@@ -562,7 +562,7 @@ local function normalizeDaily(daily)
   return rows
 end
 
-local function normalizeModel(payload)
+local function normalizeModel(payload, fingerprint)
   local result = payload.result
   local realtime = result.realtime
   local hourly = type(result.hourly) == "table" and result.hourly or {}
@@ -578,7 +578,7 @@ local function normalizeModel(payload)
   local airQuality = normalizeAirQuality(realtime)
   local precipitationGraph = normalizePrecipitationGraph(result.minutely)
   local lifeIndex = normalizeLifeIndex(daily, realtime)
-  if allergy ~= nil and allergyFingerprint == configFingerprint() then
+  if allergy ~= nil and allergyFingerprint == fingerprint then
     lifeIndex.allergy = allergy
   end
 
@@ -822,7 +822,7 @@ local function requestWeather()
       return
     end
 
-    local model = normalizeModel(payload)
+    local model = normalizeModel(payload, fingerprint)
     lastGoodModel = model
     lastFetchAt = os.time()
     lastFetchFailed = false
