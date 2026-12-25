@@ -1,119 +1,113 @@
 # MPRIS Lyrics
 
-Synced lyrics on the Noctalia bar for the active media player. Lyrics are fetched
-from NetEase Music, QQ Music, or LRCLib (configurable priority).
+Synced lyrics on the Noctalia bar for whatever MPRIS player is playing.
 
-## Plugin
+- Lyrics from NetEase Music, QQ Music, or LRCLib, with automatic fallback.
+- Word-by-word highlight when the source has word timing (some NetEase and QQ
+  Music songs).
+- Optional second line with the translation or romanization.
+- Stays in sync on seeks, skips, and pauses, and ignores browser tabs by default.
 
 | Field | Value |
 | --- | --- |
 | ID | `0x1ce/mpris-lyrics` |
-| Entries | Bar widget: `bar`; service: `lyrics` |
+| Entries | bar widget `bar`, service `lyrics` |
 
 ## Requirements
 
-Install on `PATH`:
+- Noctalia v5.5.0 or newer (`plugin_api = 51`)
+- `busctl` (systemd) to read the player's playback position
+- `openssl` for NetEase search. QQ Music word timing also uses `openssl zlib`;
+  when your openssl build lacks it, QQ Music still works without the highlight.
+- Network access to NetEase, QQ Music, and LRCLib
 
-- `busctl` (from systemd) — talks to Noctalia's `dev.noctalia.Mpris` control plane
-- `openssl` — required for NetEase Music weapi encryption
-
-Network access is used for LRCLib, NetEase, and QQ Music.
-
-## Usage
-
-1. Add the parent repository as a plugin source (git or path):
+## Install
 
 ```sh
-# git
 noctalia msg plugins source add personal git https://github.com/OHMCFXG/noctalia-plugins.git
-
-# or local checkout
-noctalia msg plugins source add personal path /path/to/noctalia-plugins
-
 noctalia msg plugins enable 0x1ce/mpris-lyrics
 ```
 
-2. Place the bar widget `0x1ce/mpris-lyrics:bar` on a bar.
-3. Play a track in an allowed player. The service fetches lyrics and the bar
-   shows the current line.
-
-### Interactions
+Then add `0x1ce/mpris-lyrics:bar` to a bar in the bar editor and play something.
 
 | Input | Action |
 | --- | --- |
-| Hover | Tooltip with title, artist, state, and source |
-| Right-click | Force refresh lyrics |
-| Middle-click | Open widget settings (host built-in) |
-
-### Hide / filter
-
-By default browser players (`firefox`, `chrome`, `zen`) are blacklisted so a
-YouTube tab does not steal the active player. Adjust under plugin settings.
+| Hover | Title, artist, player, state, and lyrics source |
+| Right-click | Fetch the lyrics again |
+| Middle-click | Widget settings |
 
 ## Settings
 
-Noctalia exposes plugin settings in **two places**:
+**Settings → Plugins → gear** (shared by all bar instances):
 
-| Where | What |
-| --- | --- |
-| **Settings → Plugins → gear** | Plugin-level `[[setting]]` (filter + lyrics fetch) |
-| **Middle-click the bar widget** | Widget-level `[[widget.setting]]` (bar display) + host built-ins |
-
-### Plugin-level (Plugins gear)
-
-| Setting | Type | Default | Description |
+| Setting | Key | Default | Notes |
 | --- | --- | --- | --- |
-| `playerFilterMode` | select | `blacklist` | `off` / `blacklist` / `whitelist` |
-| `playerFilterList` | string_list | firefox, chrome, zen | Substring match on identity / desktop entry |
-| `primaryLyricsSource` | select | `netease` | Tried first; fallback order is netease → qqmusic → lrclib |
-| `preferPlayerLyrics` | bool | `false` | Prefer MPRIS-embedded player lyrics before network sources |
-| `requestTimeoutMs` | int | `5000` | Network timeout (ms) |
-| `lyricAdvanceMs` | int | `0` | Positive shows lyrics earlier; usually leave at 0 |
+| Player Filter | `playerFilterMode` | ignore listed | `off` / `blacklist` / `whitelist` |
+| Filter List | `playerFilterList` | firefox, chrome, zen | Partial, case-insensitive match on player name or app ID |
+| Preferred Lyrics Source | `primaryLyricsSource` | NetEase | Others are tried if it has no lyrics |
+| Prefer Player Lyrics | `preferPlayerLyrics` | off | Use lyrics the player itself provides |
+| Lyrics Offset | `lyricAdvanceMs` | 0 | ms; positive shows lyrics earlier |
+| NetEase Encryption Timeout | `requestTimeoutMs` | 5000 | Advanced; rarely needs changing |
 
-### Widget-level (middle-click `bar`)
+**Middle-click the widget** (per bar instance):
 
-| Setting | Type | Default | Description |
+| Setting | Key | Default | Notes |
 | --- | --- | --- | --- |
-| `barMaxWidth` | int | `180` | Max / fixed width (px); min 60 |
-| `barWidthMode` | select | `adaptive` | `adaptive` or `fixed`; overflow is truncated |
-| `barHideWhenIdle` | bool | `true` | Hide when no active track |
-| `showBarStatusDot` | bool | `true` | Colored state indicator |
+| Width Mode | `barWidthMode` | adaptive | Fixed mode ends long lines with an ellipsis |
+| Fixed Width | `barMaxWidth` | 180 | px; only in fixed mode |
+| Alignment | `textAlign` | center | Applies with fixed width or two lines |
+| Hide When Idle | `barHideWhenIdle` | on | |
+| Status Dot | `showBarStatusDot` | on | Color shows searching / ready / error |
+| Left / Right Padding | `paddingLeft` / `paddingRight` | 3 | px |
+| Word Highlight | `lyricFill` | on | Only for lyrics with word timing |
+| Show Second Line | `showSecondaryLine` | off | Translation or romanization |
+| Second Line Content | `secondaryLineContent` | translation | |
+| Lyric / Second Line Font Size | `secondaryPrimaryFontSize` / `secondaryFontSize` | 12 / 10 | Advanced, two-line mode |
+| Line Spacing | `secondaryLineGap` | -4 | Advanced; negative tightens the lines |
+| Second Line Opacity | `secondaryOpacity` | 70 | Advanced; 30–100 |
 
-> Manifest (`plugin.toml`) changes need **disable + enable** (or a shell restart).
-> Only `.luau` edits hot-reload.
+## How it works
 
-## IPC
+- **Track** comes from `noctalia.mediaPlayer()`. **Position** comes from the
+  player's own MPRIS `Position` via `busctl` (every 400 ms while playing, 1 s
+  while paused) and is interpolated locally in between. Noctalia's own position
+  can stay offset by minutes for some players, so it is only a cold-start guess.
+- **Jumps** over 1.5 s (seek, new track) are applied once a second sample agrees,
+  so one bad sample never moves the lyrics.
+- **Paused players**: when the shell hands the active player to a filtered one
+  (pausing a music app often hands it to a browser tab), the plugin keeps
+  following the last allowed player until it exits or another allowed player
+  starts.
+- **Word timing**: NetEase `yrc` is a plain GET (`/api/song/lyric/v1?yv=-1`). QQ
+  Music `QRC` is decrypted in Luau (QQ's non-standard 3DES, spread across ticks,
+  about 100 ms CPU per song) and inflated with `openssl zlib -d`. Any failure
+  falls back to plain LRC. The widget only ticks fast (66 ms) while a
+  word-timed line is playing.
+
+## Troubleshooting
+
+- **No lyrics, bar hidden**: check the player is not matched by the filter list.
+- **Lyrics consistently early or late**: adjust Lyrics Offset.
+- **Logs**: `grep mpris-lyrics ~/.cache/noctalia/noctalia.log`. Each fetched
+  track logs its title and source.
+- Manifest or translation changes need the plugin disabled and enabled again;
+  `.luau` edits hot-reload.
+
+IPC refresh:
 
 ```sh
 noctalia msg plugin 0x1ce/mpris-lyrics:lyrics all refresh
 ```
 
-## Notes
+## Files
 
-- Track metadata and playback position come from Noctalia's internal D-Bus API
-  (`dev.noctalia.Mpris`). Embedded player lyrics are read from the player's own
-  MPRIS `Metadata` (e.g. `xesam:asText`) when **Prefer Player Lyrics** is on.
-- Network requests use `noctalia.http`, which is **libcurl** inside Noctalia
-  (not Qt Network / Quickshell XHR). On this machine both **NetEase** (weapi
-  encrypt via openssl + `noctalia.http` POST) and **QQ Music** (search + lyric
-  via `noctalia.http`) work without spawning an external `curl` process.
-  LRCLib uses `noctalia.http` only.
-- `requestTimeoutMs` currently budgets the NetEase openssl subprocess; the host
-  HTTP client uses its own fixed timeout (~30s).
-- This port does **not** include the v4 desktop widget or "prefer player lyrics".
-- Entry scripts are self-contained (plugin VMs have no `require`).
-
-## Translations
-
-| File | Language |
+| File | Role |
 | --- | --- |
-| `translations/en.json` | English (default / fallback) |
-| `translations/zh-Hans.json` | Simplified Chinese |
-
-Noctalia loads `en.json` first, then overlays the shell language file when it is
-not English. With the shell set to Simplified Chinese (`zh-Hans`, often selected
-as `zh-CN`), status text, tooltips, notifications, and setting labels use the
-Chinese strings above.
-
-UI strings go through `noctalia.tr(...)`. Nested JSON keys are flattened with
-dots (e.g. `settings.advance.label`).
+| `service.luau` | Player tracking, playhead, fetch orchestration, snapshot |
+| `widget.luau` | Bar rendering from the snapshot |
+| `lib/text.luau` | Text normalization, track keys, search scoring |
+| `lib/lrc.luau` | Sliced LRC / word-timed parsers, line lookup, translation merge |
+| `lib/player_meta.luau` | Lyrics embedded in player metadata |
+| `lib/qrc.luau`, `lib/qrc_tables.luau` | QQ Music QRC decryption (algorithm from [WXRIW/QQMusicDecoder](https://github.com/WXRIW/QQMusicDecoder), MIT) |
+| `sources/*.luau` | NetEase, QQ Music, LRCLib fetchers and HTTP helpers |
+| `translations/*.json` | English (fallback) and Simplified Chinese |

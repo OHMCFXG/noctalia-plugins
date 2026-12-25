@@ -67,6 +67,8 @@ noctalia-plugins/
 │   ├── plugin.toml
 │   ├── service.luau
 │   ├── widget.luau
+│   ├── lib/                     # text, LRC parsing, player metadata
+│   ├── sources/                 # NetEase / QQ Music / LRCLib fetchers
 │   ├── README.md
 │   ├── thumbnail.webp
 │   └── translations/

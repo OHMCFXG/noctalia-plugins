@@ -1,10 +1,29 @@
 --!nonstrict
 -- MPRIS Lyrics — headless service.
--- Polls Noctalia's dev.noctalia.Mpris control plane, fetches synced lyrics from
+-- Polls noctalia.mediaPlayer(), fetches synced lyrics from
 -- NetEase / QQ Music / LRCLib, and publishes a snapshot for the bar widget.
--- Note: plugin VMs have no `require`; helpers are local to this file.
 
 noctalia.setUpdateInterval(100)
+
+local text = require("./lib/text.luau")
+local cleanText = text.cleanText
+local formatTrack = text.formatTrack
+local buildTrackKey = text.buildTrackKey
+local lrc = require("./lib/lrc.luau")
+local newLrcScan = lrc.newLrcScan
+local stepLrcScan = lrc.stepLrcScan
+local newYrcScan = lrc.newYrcScan
+local stepYrcScan = lrc.stepYrcScan
+local qrc = require("./lib/qrc.luau")
+local finalizeLrcScan = lrc.finalizeLrcScan
+local parsePlainLyrics = lrc.parsePlainLyrics
+local findLineIndex = lrc.findLineIndex
+local mergeTimedField = lrc.mergeTimedField
+local player_meta = require("./lib/player_meta.luau")
+local extractLyricsFromMetadataDict = player_meta.extractLyricsFromMetadataDict
+local variantData = player_meta.variantData
+local parseMetadataJson = player_meta.parseMetadataJson
+local busctlMetadataCommand = player_meta.busctlMetadataCommand
 
 -- ── Config ───────────────────────────────────────────────────────────────────
 
@@ -16,44 +35,18 @@ local function log(msg)
   noctalia.log(`mpris-lyrics: {msg}`)
 end
 
--- Wall-clock / monotonic time for playhead + poll throttles.
--- Pure Lua only has os.time() (1s) and os.clock() (CPU time, freezes when idle).
--- Prefer /proc/uptime (monotonic, fractional seconds) when readable; fall back to
--- accumulating host update() ticks.
 local TICK_MS = 100 -- how often update() runs (line index + poll throttle)
-local POS_POLL_MS = 400 -- GetPositionActive while playing with synced lyrics
-local ACTIVE_POLL_MS = 1000 -- GetActivePlayer (metadata / player switch)
--- Note: no fixed TRANSPORT_LEAD_MS. Host position is already projected; local
--- nowMs() is real monotonic time. User-facing lead is lyricAdvanceMs only.
-local wallMs = 0
-local useProcUptime = true
+local POS_POLL_MS = 400 -- position resync while playing with synced lyrics
+local PAUSED_POS_POLL_MS = 1000 -- paused: catch seeks / player exit / background skips
+local ACTIVE_POLL_MS = 200 -- noctalia.mediaPlayer(): in-process, cheap
 
-local function nowMsFromProc()
-  local raw = noctalia.readFile("/proc/uptime")
-  if type(raw) ~= "string" then
-    return nil
-  end
-  local sec = tonumber(string.match(raw, "^[%d%.]+"))
-  if sec == nil then
-    return nil
-  end
-  return math.floor(sec * 1000)
-end
+-- Wall clock, 1ms resolution, no syscall-per-read file I/O. A clock step (NTP,
+-- manual change) looks like a seek to syncPlayhead and is corrected by the next
+-- confirmed player sample.
+local nowMs = noctalia.nowMs
 
-local function nowMs()
-  if useProcUptime then
-    local ms = nowMsFromProc()
-    if ms ~= nil then
-      wallMs = ms
-      return ms
-    end
-    useProcUptime = false
-    log(" /proc/uptime unavailable; falling back to update-tick clock")
-  end
-  return wallMs
-end
-
--- Fingerprint of service-owned settings (filter / source / timing).
+-- Fingerprint of the settings that decide which player / lyrics get fetched.
+-- lyricAdvanceMs and requestTimeoutMs are read live and need no refetch.
 local function lyricsConfigFingerprint()
   local list = cfg("playerFilterList")
   local listKey = ""
@@ -69,681 +62,44 @@ local function lyricsConfigFingerprint()
     listKey,
     tostring(cfg("primaryLyricsSource") or ""),
     tostring(cfg("preferPlayerLyrics")),
-    tostring(cfg("requestTimeoutMs") or ""),
-    tostring(cfg("lyricAdvanceMs") or ""),
   }, "|")
 end
 
-local lastLyricsConfigFp = lyricsConfigFingerprint()
 
--- ── Text / track helpers ────────────────────────────────────────────────────
+-- ── MPRIS via noctalia.mediaPlayer() ─────────────────────────────────────────
+-- Same active player as dev.noctalia.Mpris GetActivePlayer (both read
+-- MprisService::activePlayer()), but a synchronous in-process read instead of a
+-- busctl subprocess. The host's position quirks (unprojected samples right after
+-- a track change, 0 before the first authoritative sample) are identical, so
+-- syncPlayhead keeps its defenses and the poll cadence is unchanged.
 
-local function cleanText(value)
-  if value == nil then
-    return ""
-  end
-  local text = tostring(value)
-  text = text:gsub("[\r\n\t]+", " "):gsub("%s+", " ")
-  return noctalia.string.trim(text)
-end
-
-local function normalizeText(value)
-  local text = cleanText(value):lower()
-  text = text:gsub("%b()", " "):gsub("%b[]", " "):gsub("%b{}", " ")
-  text = text:gsub("（.-）", " "):gsub("【.-】", " "):gsub("〈.-〉", " "):gsub("《.-》", " ")
-  text = text:gsub("%f[%w]feat%.?%f[%W]", " "):gsub("%f[%w]ft%.?%f[%W]", " ")
-  text = text:gsub("%f[%w]with%f[%W]", " "):gsub("%f[%w]vs%.?%f[%W]", " ")
-  -- Keep letters/digits/CJK; drop common ASCII punctuation only.
-  text = text:gsub("[%c!-/:-@%[-`{-~]+", " ")
-  return noctalia.string.trim(text:gsub("%s+", " "))
-end
-
-local function formatTrack(title, artist)
-  title = cleanText(title)
-  artist = cleanText(artist)
-  if title ~= "" and artist ~= "" then
-    return `{artist} - {title}`
-  end
-  return title ~= "" and title or artist
-end
-
--- Identity is title+artist only. Album/length often arrive a poll later; including
--- them in the key causes a second "track change" (loading flash + re-fetch) mid
--- credit-header. Album is still used for scoring when present.
-local function buildTrackKey(title, artist, _album)
-  return table.concat({
-    normalizeText(title),
-    normalizeText(artist),
-  }, "::")
-end
-
-local function countTokenOverlap(a, b)
-  if a == "" or b == "" then
-    return 0
-  end
-  local right = {}
-  for token in string.gmatch(b, "%S+") do
-    right[token] = true
-  end
-  local score = 0
-  for token in string.gmatch(a, "%S+") do
-    if right[token] then
-      score += 1
-    end
-  end
-  return score
-end
-
-local function scoreTextMatch(target, candidate, exactScore, partialScore)
-  if target == "" or candidate == "" then
-    return 0
-  end
-  if target == candidate then
-    return exactScore
-  end
-  if string.find(target, candidate, 1, true) or string.find(candidate, target, 1, true) then
-    return partialScore
-  end
-  return countTokenOverlap(target, candidate) * 5
-end
-
--- HTTP callbacks share a 25ms thread-CPU budget (Noctalia kCallbackBudget).
--- Cap every source the same; early-exit when title+artist+duration match well.
-local SEARCH_CANDIDATE_LIMIT = 12
--- title exact(100) + artist exact(70) + duration(35)
-local SCORE_EARLY_EXIT = 205
-
-local function makeTrackNorms(track)
-  return {
-    title = normalizeText(track.title),
-    artist = normalizeText(track.artist),
-    album = normalizeText(track.album),
-    durationMs = math.max(0, math.floor(tonumber(track.duration) or 0)) * 1000,
-  }
-end
-
--- Pattern probe rather than trim(): callers pass whole lyric bodies, and trimming
--- one per candidate would allocate a full copy of each just to test emptiness.
-local function nonEmptyText(value)
-  if value == nil then
-    return false
-  end
-  return string.find(tostring(value), "%S") ~= nil
-end
-
-local function scoreTrackCandidate(norms, title, artists, album, durationMs)
-  local score = scoreTextMatch(norms.title, normalizeText(title), 100, 55)
-  local bestArtist = 0
-  if type(artists) == "table" then
-    for _, name in ipairs(artists) do
-      local s = scoreTextMatch(norms.artist, normalizeText(name), 70, 35)
-      if s > bestArtist then
-        bestArtist = s
-      end
-    end
-  end
-  score += bestArtist
-  score += scoreTextMatch(norms.album, normalizeText(album), 20, 10)
-  durationMs = tonumber(durationMs) or 0
-  if norms.durationMs > 0 and durationMs > 0 and math.abs(norms.durationMs - durationMs) < 5000 then
-    score += 35
-  end
-  return score
-end
-
--- ── LRC parsing ──────────────────────────────────────────────────────────────
-
-local function parseFraction(raw)
-  if raw == nil or raw == "" then
-    return 0
-  end
-  local digits = tostring(raw):gsub("[^0-9]", "")
-  if digits == "" then
-    return 0
-  end
-  if #digits == 1 then
-    return tonumber(digits) * 100
-  end
-  if #digits == 2 then
-    return tonumber(digits) * 10
-  end
-  return tonumber(digits:sub(1, 3))
-end
-
-local function parseTimestamp(token)
-  local raw = cleanText(token)
-  if raw == "" then
-    return nil
+local function readActivePlayer()
+  local p = noctalia.mediaPlayer()
+  if type(p) ~= "table" then
+    return { found = false }
   end
   local parts = {}
-  for part in string.gmatch(raw, "[^:]+") do
-    table.insert(parts, part)
-  end
-  if #parts < 2 or #parts > 3 then
-    return nil
-  end
-  local hours, minutes, secondChunk = 0, 0, ""
-  if #parts == 3 then
-    hours = tonumber(parts[1])
-    minutes = tonumber(parts[2])
-    secondChunk = parts[3]
-  else
-    minutes = tonumber(parts[1])
-    secondChunk = parts[2]
-  end
-  if hours == nil or minutes == nil then
-    return nil
-  end
-  local secParts = {}
-  for part in string.gmatch(secondChunk, "[^.,]+") do
-    table.insert(secParts, part)
-  end
-  local seconds = tonumber(secParts[1])
-  if seconds == nil then
-    return nil
-  end
-  local millis = parseFraction(secParts[2])
-  return (((hours * 60) + minutes) * 60 + seconds) * 1000 + millis
-end
-
--- LRC scanning is the heaviest thing this plugin does, and the host meters it:
--- http callbacks get 25ms of thread CPU (kCallbackBudget), update() only 12ms
--- (kUpdateBudget). Three overruns in a row mark the whole runtime unhealthy and
--- Noctalia stops delivering it events — update() included — so the service
--- freezes until the plugin reloads. The scanner is therefore resumable: the
--- network path advances it one slice per tick instead of parsing in one go.
-local MAX_LRC_BYTES = 200000
--- Bounds finalizeLrcScan's table.sort, the one step that runs whole inside a
--- single slice rather than being chunked. Real lyrics stay in the low hundreds of
--- cues: we never request NetEase's per-word `yrc`, and enhanced-LRC inline timings
--- (`<00:12.00>`) are text to this scanner, not tags. 1200 leaves headroom over
--- anything genuine while keeping the sort far under update()'s 12ms.
-local MAX_LRC_ENTRIES = 1200
-
-local function newLrcScan(text)
-  local raw = tostring(text or "")
-  -- An unclosed '[' makes the tag pattern backtrack over the whole tail at every
-  -- '[', so refuse oversized bodies instead of gambling on the budget.
-  if #raw > MAX_LRC_BYTES or not string.find(raw, "%S") then
-    raw = ""
-  end
-  return {
-    raw = raw,
-    lastEnd = 1,
-    pendingTimes = {},
-    globalOffsetMs = 0,
-    result = {},
-    scanned = false,
-  }
-end
-
--- Emit raw[from..to] once per pending timestamp. File-local rather than a closure
--- inside stepLrcScan, which would allocate one per slice (i.e. per tick).
-local function flushScanPending(scan, from, to)
-  local pending = scan.pendingTimes
-  if #pending == 0 then
-    return
-  end
-  -- cleanText collapses \r, so the body never needs a whole-string gsub pass.
-  local lyric = cleanText(scan.raw:sub(from, to))
-  if lyric ~= "" then
-    local result = scan.result
-    for _, t in ipairs(pending) do
-      table.insert(result, { timeMs = t, text = lyric })
-    end
-  end
-  scan.pendingTimes = {}
-end
-
--- Walk [tags], consuming at most `maxTags` per call. Text after a timestamp tag
--- belongs to that timestamp until the next timestamp (handles single-line LRC
--- where NetEase/others omit newlines between cues). True once the body is done.
-local function stepLrcScan(scan, maxTags)
-  if scan.scanned then
-    return true
-  end
-  local raw = scan.raw
-  local result = scan.result
-
-  for _ = 1, maxTags do
-    local s, e, inner = string.find(raw, "%[([^%]]+)%]", scan.lastEnd)
-    if not s then
-      flushScanPending(scan, scan.lastEnd, #raw)
-      scan.scanned = true
-      break
-    end
-
-    -- Text between previous tag end and this tag belongs to previous timestamps.
-    if s > scan.lastEnd then
-      flushScanPending(scan, scan.lastEnd, s - 1)
-    end
-
-    local offsetMatch = string.match(inner, "^%s*[Oo][Ff][Ff][Ss][Ee][Tt]%s*:%s*(-?%d+)%s*$")
-    if offsetMatch then
-      scan.globalOffsetMs = tonumber(offsetMatch) or 0
-    else
-      local ts = parseTimestamp(inner)
-      if ts ~= nil then
-        table.insert(scan.pendingTimes, math.max(0, ts + scan.globalOffsetMs))
-      end
-      -- Non-time tag (ar/ti/al/by…): ignore, do not flush.
-    end
-    scan.lastEnd = e + 1
-
-    if #result >= MAX_LRC_ENTRIES then
-      scan.scanned = true
-      break
-    end
-  end
-  return scan.scanned
-end
-
--- Order by time and drop duplicate cues. Providers almost always emit sorted LRC,
--- so check first and skip the comparator sort when it would be a no-op.
-local function finalizeLrcScan(scan)
-  local result = scan.result
-  local sorted = true
-  for i = 2, #result do
-    local prev, cur = result[i - 1], result[i]
-    if cur.timeMs < prev.timeMs or (cur.timeMs == prev.timeMs and cur.text < prev.text) then
-      sorted = false
-      break
-    end
-  end
-  if not sorted then
-    table.sort(result, function(a, b)
-      if a.timeMs == b.timeMs then
-        return a.text < b.text
-      end
-      return a.timeMs < b.timeMs
-    end)
-  end
-
-  local deduped = {}
-  for _, item in ipairs(result) do
-    local prev = deduped[#deduped]
-    if not prev or prev.timeMs ~= item.timeMs or prev.text ~= item.text then
-      table.insert(deduped, item)
-    end
-  end
-  return deduped
-end
-
--- One-shot parse, for bodies small enough to stay inside a single call budget
--- (player-embedded metadata). Network responses go through the sliced scanner.
-local function parseLrc(text)
-  local scan = newLrcScan(text)
-  while not stepLrcScan(scan, MAX_LRC_ENTRIES) do
-  end
-  return finalizeLrcScan(scan)
-end
-
-local function parsePlainLyrics(text)
-  local raw = tostring(text or "")
-  if not string.find(raw, "%S") then
-    return {}
-  end
-  local result = {}
-  for line in string.gmatch(raw, "[^\n]+") do
-    local cleaned = cleanText(line)
-    if cleaned ~= "" and cleaned ~= result[#result] then
-      table.insert(result, cleaned)
-    end
-  end
-  return result
-end
-
-local function findLineIndex(entries, positionMs)
-  if type(entries) ~= "table" or #entries == 0 then
-    return -1
-  end
-  local target = tonumber(positionMs) or 0
-  local low, high, best = 1, #entries, -1
-  while low <= high do
-    local mid = math.floor((low + high) / 2)
-    local value = tonumber(entries[mid].timeMs) or 0
-    if value <= target then
-      best = mid
-      low = mid + 1
-    else
-      high = mid - 1
-    end
-  end
-  -- 1-based index → convert to 0-based for parity with v4, but we use 1-based in Luau
-  return best
-end
-
-local function selectBestLrcLibRecord(track, records)
-  if type(records) ~= "table" or #records == 0 then
-    return nil
-  end
-  local norms = makeTrackNorms(track)
-  local duration = math.max(0, math.floor(tonumber(track.duration) or 0))
-  local bestRecord, bestScore = nil, -1e9
-  local maxScan = math.min(#records, SEARCH_CANDIDATE_LIMIT)
-
-  for i = 1, maxScan do
-    local record = records[i]
-    if type(record) == "table" then
-      local title = normalizeText(record.trackName or record.track_name or record.name)
-      local artist = normalizeText(record.artistName or record.artist_name or record.artist)
-      local album = normalizeText(record.albumName or record.album_name or record.album)
-      local recordDuration = math.max(0, math.floor(tonumber(record.duration or record.length or record.trackLength) or 0))
-      -- Presence only — do not cleanText full lyric bodies while scoring.
-      local hasSynced = nonEmptyText(record.syncedLyrics or record.synced_lyrics)
-      local hasPlain = nonEmptyText(record.plainLyrics or record.plain_lyrics or record.lyrics)
-      local score = 0
-      if hasSynced then
-        score += 120
-      elseif hasPlain then
-        score += 40
-      end
-      score += scoreTextMatch(norms.title, title, 100, 55)
-      score += scoreTextMatch(norms.artist, artist, 70, 35)
-      score += scoreTextMatch(norms.album, album, 20, 10)
-      if duration > 0 and recordDuration > 0 then
-        local diff = math.abs(duration - recordDuration)
-        if diff == 0 then
-          score += 35
-        else
-          score += math.max(0, 35 - math.min(35, diff))
-        end
-      end
-      if score > bestScore then
-        bestScore = score
-        bestRecord = record
-        if bestScore >= SCORE_EARLY_EXIT + 120 then
-          -- synced bonus + title/artist/duration strong match
-          break
-        end
-      end
-    end
-  end
-  return bestRecord
-end
-
--- Pull the raw lyric bodies out of an LRCLib record. Deliberately does not parse:
--- the caller hands these to the sliced parser so no http callback tokenizes LRC.
-local function recordLyricTexts(record)
-  if type(record) ~= "table" then
-    return "", ""
-  end
-  local synced = tostring(record.syncedLyrics or record.synced_lyrics or "")
-  local plain = tostring(record.plainLyrics or record.plain_lyrics or record.lyrics or "")
-  if not nonEmptyText(synced) then
-    synced = ""
-  end
-  if not nonEmptyText(plain) then
-    plain = ""
-  end
-  return synced, plain
-end
-
--- Attach a timed secondary LRC track onto primary entries by nearest timestamp.
--- Both sides are time-sorted → two-pointer O(n+m) instead of O(n*m). A missing
--- field counts as empty, so entries need no pre-initialisation pass (and
--- currentLineField() tolerates nil too).
-local function mergeTimedField(primary, secondary, field, toleranceMs)
-  if type(primary) ~= "table" or type(secondary) ~= "table" or #secondary == 0 then
-    return primary
-  end
-  toleranceMs = tonumber(toleranceMs) or 500
-  local j = 1
-  local nPrimary = #primary
-  if nPrimary == 0 then
-    return primary
-  end
-  for _, s in ipairs(secondary) do
-    local text = s.text or ""
-    if text ~= "" then
-      local st = tonumber(s.timeMs) or 0
-      while j < nPrimary do
-        local curDist = math.abs((tonumber(primary[j].timeMs) or 0) - st)
-        local nextDist = math.abs((tonumber(primary[j + 1].timeMs) or 0) - st)
-        if nextDist <= curDist then
-          j += 1
-        else
-          break
-        end
-      end
-      local dist = math.abs((tonumber(primary[j].timeMs) or 0) - st)
-      if dist <= toleranceMs then
-        local cur = primary[j][field]
-        if cur == nil or cur == "" then
-          primary[j][field] = text
-        end
-      end
-    end
-  end
-  return primary
-end
-
--- ── MPRIS via busctl JSON ────────────────────────────────────────────────────
-
-local function variantData(node)
-  if type(node) ~= "table" then
-    return node
-  end
-  if node.data ~= nil then
-    return node.data
-  end
-  return node
-end
-
-local function unwrapPlayerDict(dict)
-  if type(dict) ~= "table" then
-    return nil
-  end
-  local player = {}
-  for key, node in pairs(dict) do
-    player[key] = variantData(node)
-  end
-  return player
-end
-
-local function parseGetActivePlayerJson(raw)
-  local decoded, err = noctalia.json.decode(raw)
-  if not decoded then
-    return nil, err or "json decode failed"
-  end
-  local payload = decoded.data
-  if type(payload) ~= "table" then
-    return nil, "unexpected busctl shape"
-  end
-  local found = payload[1]
-  local dict = payload[2]
-  if found ~= true then
-    return { found = false }
-  end
-  local player = unwrapPlayerDict(dict)
-  if not player then
-    return { found = false }
-  end
-  local artists = player.artists
-  local artistJoined = ""
-  if type(artists) == "table" then
-    local parts = {}
-    for _, a in ipairs(artists) do
+  if type(p.artists) == "table" then
+    for _, a in ipairs(p.artists) do
       local name = cleanText(a)
       if name ~= "" then
         table.insert(parts, name)
       end
     end
-    artistJoined = table.concat(parts, ", ")
   end
-  local positionUs = tonumber(player.position_us) or 0
-  local lengthUs = tonumber(player.length_us) or 0
+  local status = cleanText(p.status)
   return {
     found = true,
-    busName = cleanText(player.bus_name),
-    identity = cleanText(player.identity),
-    desktopEntry = cleanText(player.desktop_entry),
-    playbackStatus = cleanText(player.playback_status),
-    title = cleanText(player.title),
-    artist = artistJoined,
-    album = cleanText(player.album),
-    positionMs = math.max(0, math.floor(positionUs / 1000)),
-    lengthMs = math.max(0, math.floor(lengthUs / 1000)),
-    isPlaying = cleanText(player.playback_status) == "Playing",
+    busName = cleanText(p.busName),
+    identity = cleanText(p.identity),
+    desktopEntry = cleanText(p.desktopEntry),
+    title = cleanText(p.title),
+    artist = table.concat(parts, ", "),
+    album = cleanText(p.album),
+    positionMs = math.max(0, math.floor(tonumber(p.positionMs) or 0)),
+    lengthMs = math.max(0, math.floor(tonumber(p.lengthMs) or 0)),
+    isPlaying = status == "Playing",
   }
-end
-
-local function parseGetPositionJson(raw)
-  local decoded, err = noctalia.json.decode(raw)
-  if not decoded then
-    return nil, err or "json decode failed"
-  end
-  local payload = decoded.data
-  local us = nil
-  if type(payload) == "table" then
-    us = tonumber(payload[1])
-  else
-    us = tonumber(payload)
-  end
-  if us == nil or us < 0 then
-    return nil, "bad position"
-  end
-  return math.floor(us / 1000)
-end
-
-local BUSCTL_ACTIVE =
-  "busctl --user call dev.noctalia.Mpris /dev/noctalia/Mpris dev.noctalia.Mpris GetActivePlayer --json=short"
-local BUSCTL_POS =
-  "busctl --user call dev.noctalia.Mpris /dev/noctalia/Mpris dev.noctalia.Mpris GetPositionActive --json=short"
-
-local function shellQuote(value)
-  return "'" .. tostring(value):gsub("'", "'\"'\"'") .. "'"
-end
-
--- Read embedded lyrics from the player's own MPRIS Metadata (not Noctalia's
--- control dict). Keys commonly used by players / KDE / LRC providers.
-local PLAYER_LYRIC_META_KEYS = {
-  "xesam:asText",
-  "xesam:lyrics",
-  "xesam:lyric",
-  "xesam:lrc",
-  "mpris:lyrics",
-  "kde:lyrics",
-  "lyrics",
-  "lyric",
-  "syncedLyrics",
-  "synced_lyrics",
-  "lrc",
-  "lrcLyrics",
-  "lrc_lyrics",
-  "lyricsText",
-  "lyricText",
-  "lrcText",
-}
-
-local function isLikelyLyricsMetaKey(key)
-  local k = tostring(key or ""):lower()
-  if k == "xesam:astext" then
-    return true
-  end
-  return string.find(k, "lyric", 1, true) ~= nil or string.find(k, "lrc", 1, true) ~= nil
-end
-
-local function metaValueToText(value)
-  if value == nil then
-    return ""
-  end
-  if type(value) == "table" then
-    -- busctl --json wraps as { type=..., data=... }
-    if value.data ~= nil then
-      return metaValueToText(value.data)
-    end
-    local parts = {}
-    for _, item in ipairs(value) do
-      local line = cleanText(item)
-      if line ~= "" then
-        table.insert(parts, line)
-      end
-    end
-    return table.concat(parts, "\n")
-  end
-  return tostring(value)
-end
-
--- Reads lyrics the player itself advertises on MPRIS (xesam:asText and friends).
---
--- Unlike the network sources this parses inline, via the one-shot parseLrc, once
--- per candidate — so it is the one path that can still overrun a callback budget.
--- Kept that way deliberately: it is gated behind preferPlayerLyrics (off by
--- default), players advertise one candidate in practice, and MAX_LRC_BYTES caps
--- each body. If that setting ever becomes the default, route this through
--- enqueueParseJob like the network sources instead.
-local function extractLyricsFromMetadataDict(dict)
-  if type(dict) ~= "table" then
-    return ""
-  end
-  local candidates = {}
-  local seen = {}
-
-  local function addCandidate(raw)
-    local text = metaValueToText(raw)
-    -- Do not cleanText here — preserve newlines for LRC.
-    text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
-    local trimmed = noctalia.string.trim(text)
-    if trimmed == "" or seen[trimmed] then
-      return
-    end
-    seen[trimmed] = true
-    table.insert(candidates, text)
-  end
-
-  for _, key in ipairs(PLAYER_LYRIC_META_KEYS) do
-    if dict[key] ~= nil then
-      addCandidate(dict[key])
-    end
-  end
-  for key, value in pairs(dict) do
-    if isLikelyLyricsMetaKey(key) then
-      addCandidate(value)
-    end
-  end
-
-  for _, text in ipairs(candidates) do
-    local synced = parseLrc(text)
-    if #synced > 0 then
-      return text, "ready", synced
-    end
-  end
-  for _, text in ipairs(candidates) do
-    local plain = parsePlainLyrics(text)
-    if #plain > 0 then
-      return text, "plain", plain
-    end
-  end
-  return "", nil, nil
-end
-
-local function parseMetadataJson(raw)
-  local decoded, err = noctalia.json.decode(raw)
-  if not decoded then
-    return nil, err or "json decode failed"
-  end
-  -- get-property --json=short: { type: "a{sv}", data: { key: {type,data}, ... } }
-  local data = decoded.data
-  if type(data) ~= "table" then
-    return nil, "unexpected metadata shape"
-  end
-  -- Sometimes nested under data again depending on busctl version
-  if data.data ~= nil and type(data.data) == "table" and data.type ~= nil then
-    data = data.data
-  end
-  local meta = {}
-  for key, node in pairs(data) do
-    meta[key] = variantData(node)
-  end
-  return meta
-end
-
-local function busctlMetadataCommand(busName)
-  -- busctl get-property SERVICE OBJECT INTERFACE PROPERTY
-  return "busctl --user get-property "
-    .. shellQuote(busName)
-    .. " /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Metadata --json=short"
 end
 
 -- Note: tryPlayerEmbeddedLyrics lives below the service-state block — it reads
@@ -821,19 +177,15 @@ local playhead = {
   capturedAt = 0,
   isPlaying = false,
   trackKey = "",
-  settleUntil = 0, -- ignore backward host samples until this (ms)
-  zeroStreak = 0, -- consecutive near-zero host samples while we estimate ahead
+  candidate = nil, -- unconfirmed jump: { pos, at, isPlaying }
+  trustNext = false, -- take the next sample as-is (after resume)
 }
 
 local fetchToken = 0
-local trackEpoch = 0 -- bumped on track identity change; invalidates in-flight pos polls
 local pendingForceRefresh = false
 local lastFetchScheduleAt = 0
 local lastActivePollAt = 0
 local lastPosPollAt = 0
-local activePollInFlight = false
-local posPollInFlight = false
-local missingDepsNotified = false
 local lastPublishedKey = ""
 local loggedSourceKey = ""
 
@@ -925,13 +277,73 @@ end
 -- is the source's continuation: it takes a result table (or nil to fall through
 -- to the next source) exactly like the old inline callbacks did. Only `token`,
 -- `cacheKey`, `finish` and at least one body are required.
+-- QQ Music word-timed lyrics need `openssl zlib -d` after the in-Luau DES pass.
+-- Probed once; when unsupported QQ simply delivers plain LRC (no fill sweep).
+local qrcInflateSupported = false
+
+local function probeQrcInflate()
+  local accepted = noctalia.runAsync({ "sh", "-c", "printf qrc | openssl zlib | openssl zlib -d" }, function(result)
+    qrcInflateSupported = result ~= nil and result.exitCode == 0 and result.stdout == "qrc"
+    if not qrcInflateSupported then
+      log("openssl has no zlib support; QQ Music word timing disabled")
+    end
+  end, 3000)
+  if not accepted then
+    log("openssl zlib probe not started; QQ Music word timing disabled")
+  end
+end
+
+local QRC_DECRYPT_SLICE_SEC = 0.006
+
+local function startPrimaryScan(job)
+  if string.find(job.words, "%S") then
+    job.scan, job.step = newYrcScan(job.words, job.wordsQrc), stepYrcScan
+  else
+    job.scan, job.step = newLrcScan(job.lrc), stepLrcScan
+  end
+end
+
+-- Inflate the decrypted QRC through openssl. Any failure ends in plain LRC.
+local function inflateQrc(job, bytes)
+  job.waiting = true
+  local path = `{noctalia.pluginDataDir()}/qrc-{job.token}.z`
+  local function finish(xml)
+    noctalia.removeFile(path)
+    if parseJob ~= job then
+      return
+    end
+    job.waiting = false
+    markFetchProgress()
+    local ok, content = pcall(qrc.lyricContent, xml)
+    job.words = if ok then content else ""
+    job.wordsQrc = true
+    startPrimaryScan(job)
+  end
+  if not noctalia.writeFile(path, bytes) then
+    finish("")
+    return
+  end
+  local accepted = noctalia.runAsync({ "openssl", "zlib", "-d", "-in", path }, function(result)
+    finish(if result and result.exitCode == 0 then result.stdout or "" else "")
+  end, 3000)
+  if not accepted then
+    finish("")
+  end
+end
+
 local function enqueueParseJob(job)
   job.lrc = job.lrc or ""
   job.tlyric = job.tlyric or ""
   job.romalrc = job.romalrc or ""
   job.plain = job.plain or ""
+  job.words = job.words or ""
   job.secondary = 1
-  job.scan = newLrcScan(job.lrc)
+  -- Word-timed body (when the source has one) is the primary track; plain LRC
+  -- is the fallback if it turns out empty. Encrypted QRC is decrypted first.
+  job.decrypt = if job.qrcHex and qrcInflateSupported then qrc.newDecrypt(job.qrcHex) else nil
+  if job.decrypt == nil then
+    startPrimaryScan(job)
+  end
   parseJob = job
 end
 
@@ -939,11 +351,23 @@ end
 -- job.entries stays nil until the primary LRC is done, which is what tells the
 -- secondary passes apart from the primary one.
 local function advanceParseJob(job)
-  if not stepLrcScan(job.scan, PARSE_SLICE_TAGS) then
+  if job.decrypt ~= nil then
+    if qrc.stepDecrypt(job.decrypt, QRC_DECRYPT_SLICE_SEC) then
+      local bytes = job.decrypt.bytes
+      job.decrypt = nil
+      inflateQrc(job, bytes)
+    end
+    return false
+  end
+  if not job.step(job.scan, if job.step == stepYrcScan then nil else PARSE_SLICE_TAGS) then
     return false
   end
   local parsed = finalizeLrcScan(job.scan)
 
+  if job.entries == nil and #parsed == 0 and job.step == stepYrcScan then
+    job.scan, job.step = newLrcScan(job.lrc), stepLrcScan
+    return false
+  end
   if job.entries == nil then
     job.entries = parsed
     if #parsed == 0 then
@@ -960,7 +384,7 @@ local function advanceParseJob(job)
   if nextTrack == nil then
     return true
   end
-  job.scan = newLrcScan(job[nextTrack.source])
+  job.scan, job.step = newLrcScan(job[nextTrack.source]), stepLrcScan
   return false
 end
 
@@ -974,6 +398,9 @@ local function stepParseJob()
   if isStale(job.token, job.cacheKey) then
     parseJob = nil
     return false
+  end
+  if job.waiting then
+    return false -- openssl is inflating; let the tick do its normal work
   end
   markFetchProgress()
 
@@ -1026,20 +453,26 @@ local function resetPlayhead()
   playhead.capturedAt = 0
   playhead.isPlaying = false
   playhead.trackKey = ""
-  playhead.settleUntil = 0
-  playhead.zeroStreak = 0
+  playhead.candidate = nil
 end
 
-local function setPlayheadBaseline(trackKey, positionMs, isPlaying, settleMs)
+-- Bumped when the playhead moves by more than jitter (drift fix, seek, track
+-- start, play/pause) so the snapshot republishes the widget's fill anchor.
+local anchorRevision = 0
+
+local function setPlayheadBaseline(trackKey, positionMs, isPlaying, capturedAt)
+  local at = capturedAt or nowMs()
+  local pos = math.max(0, math.floor(tonumber(positionMs) or 0))
+  local before = playhead.baseMs + (if playhead.isPlaying then at - playhead.capturedAt else 0)
+  if not playhead.ready or math.abs(pos - before) > 300 or playhead.isPlaying ~= not not isPlaying then
+    anchorRevision += 1
+  end
   playhead.trackKey = trackKey or ""
-  playhead.baseMs = math.max(0, math.floor(tonumber(positionMs) or 0))
-  playhead.capturedAt = nowMs()
+  playhead.baseMs = pos
+  playhead.capturedAt = at
   playhead.isPlaying = not not isPlaying
   playhead.ready = playhead.trackKey ~= ""
-  playhead.zeroStreak = 0
-  if settleMs and settleMs > 0 then
-    playhead.settleUntil = playhead.capturedAt + settleMs
-  end
+  playhead.candidate = nil
 end
 
 local function estimatePositionMs()
@@ -1060,63 +493,62 @@ local function estimatePositionMs()
   return math.floor(pos)
 end
 
--- Host projects position while Playing, but for ~1.25s after a track change
--- (and raw pos ≤ 5s) Noctalia returns unprojected MPRIS samples. Those raw
--- samples lag, and occasionally snap back to 0 even after projection resumes.
--- Logs showed: est=2710 obs=0 → line jumps 编曲→制作人. Defend with:
---   1) settle window after force/track change: no backward rebased
---   2) small lag ignore while playing
---   3) near-zero glitch filter (need 3 consecutive samples to accept →0)
-local PLAYHEAD_LAG_IGNORE_MS = 2000
-local PLAYHEAD_SETTLE_MS = 3000
-local PLAYHEAD_ZERO_GLITCH_MS = 500
+-- Player Position samples drive the playhead; between samples it free-runs on
+-- the local monotonic clock. Small differences are latency jitter, moderate ones
+-- are drift and get corrected at once. A big jump (seek, track start, or a
+-- player reporting a stale position) is only trusted once the next sample agrees
+-- with it, so one bad sample can never move the lyrics.
+local PLAYHEAD_JITTER_MS = 300 -- players update Position in ~200ms steps
+local PLAYHEAD_JUMP_MS = 1500
+local PLAYHEAD_CONFIRM_MS = 500
 
-local function syncPlayhead(observedMs, isPlaying, force)
+local function positionAt(pos, at, isPlaying, t)
+  if isPlaying then
+    return pos + math.max(0, t - at)
+  end
+  return pos
+end
+
+local function syncPlayhead(observedMs, isPlaying, sampledAt)
   local key = track.key
   if key == "" then
     resetPlayhead()
     return
   end
-  observedMs = math.max(0, math.floor(tonumber(observedMs) or 0))
-
-  if force or not playhead.ready or playhead.trackKey ~= key then
-    setPlayheadBaseline(key, observedMs, isPlaying, PLAYHEAD_SETTLE_MS)
+  if not playhead.ready or playhead.trackKey ~= key or playhead.trustNext then
+    playhead.trustNext = false
+    setPlayheadBaseline(key, observedMs, isPlaying, sampledAt)
     return
   end
 
-  local estimated = estimatePositionMs()
-  local t = nowMs()
-
-  -- play → pause: prefer local estimate if D-Bus is only slightly behind
-  if not isPlaying and playhead.isPlaying then
-    if math.abs(observedMs - estimated) <= 1200 then
-      observedMs = estimated
+  local estimated = positionAt(playhead.baseMs, playhead.capturedAt, playhead.isPlaying, sampledAt)
+  local deviation = math.abs(observedMs - estimated)
+  if deviation <= PLAYHEAD_JITTER_MS and isPlaying == playhead.isPlaying then
+    playhead.candidate = nil
+    -- Players publish Position in coarse steps, so a sample can lag the truth
+    -- but never lead it: catch up when it is ahead, ignore it when behind.
+    if observedMs > estimated then
+      setPlayheadBaseline(key, observedMs, isPlaying, sampledAt)
     end
-  elseif isPlaying and playhead.isPlaying then
-    local lag = estimated - observedMs
-    if lag > 0 then
-      -- Fresh track: free-run from baseline; host zeros/lags are noise.
-      if t < playhead.settleUntil then
-        return
-      end
-      if lag <= PLAYHEAD_LAG_IGNORE_MS then
-        return
-      end
-      -- Host occasionally reports 0 mid-play (not a real seek-to-start).
-      if observedMs <= PLAYHEAD_ZERO_GLITCH_MS then
-        playhead.zeroStreak += 1
-        if playhead.zeroStreak < 3 then
-          return
-        end
-      else
-        playhead.zeroStreak = 0
-      end
-    else
-      playhead.zeroStreak = 0
-    end
+    return
+  end
+  if deviation <= PLAYHEAD_JUMP_MS then
+    setPlayheadBaseline(key, observedMs, isPlaying, sampledAt)
+    return
   end
 
-  setPlayheadBaseline(key, observedMs, isPlaying, 0)
+  local c = playhead.candidate
+  if c ~= nil and math.abs(observedMs - positionAt(c.pos, c.at, c.isPlaying, sampledAt)) <= PLAYHEAD_CONFIRM_MS then
+    setPlayheadBaseline(key, observedMs, isPlaying, sampledAt)
+    return
+  end
+  playhead.candidate = { pos = observedMs, at = sampledAt, isPlaying = isPlaying }
+  -- Keep the free-running clock, but follow a play/pause change right away.
+  if isPlaying ~= playhead.isPlaying then
+    local keep = playhead.candidate
+    setPlayheadBaseline(key, estimated, isPlaying, sampledAt)
+    playhead.candidate = keep
+  end
 end
 
 -- ── Snapshot publish ─────────────────────────────────────────────────────────
@@ -1208,19 +640,44 @@ local function barText()
   return stateLabel()
 end
 
-local function tooltipText()
-  local parts = {}
-  if track.title ~= "" then
-    table.insert(parts, track.title)
+-- Tooltip as { key, value } rows; the host lays them out as an aligned table.
+local function tooltipRows()
+  local rows = {}
+  local function add(labelKey, value)
+    if value ~= nil and value ~= "" then
+      table.insert(rows, { noctalia.tr(labelKey), value })
+    end
   end
-  if track.artist ~= "" then
-    table.insert(parts, track.artist)
-  end
-  table.insert(parts, noctalia.tr("status.state_prefix", { state = stateLabel() }))
+  add("tooltip.title", track.title)
+  add("tooltip.artist", track.artist)
+  add("tooltip.player", track.identity)
+  add("tooltip.state", stateLabel())
   if currentLyricsSource ~= "" then
-    table.insert(parts, noctalia.tr("status.source_prefix", { source = sourceDisplayName(currentLyricsSource) }))
+    add("tooltip.source", sourceDisplayName(currentLyricsSource))
+  end
+  return rows
+end
+
+-- Change detection for the rows above.
+local function tooltipKey(rows)
+  local parts = {}
+  for _, row in ipairs(rows) do
+    table.insert(parts, `{row[1]}={row[2]}`)
   end
   return table.concat(parts, "\n")
+end
+
+-- Word timing of the current line for the widget's fill sweep, or nil when the
+-- source had no word-timed lyrics (no sweep then: guessing reads as wrong).
+local function currentLineWords()
+  if fetchState ~= "ready" or currentLineIndex < 1 or currentLineIndex > #lyricsEntries then
+    return nil
+  end
+  return lyricsEntries[currentLineIndex].words
+end
+
+local function lyricAdvanceMs()
+  return tonumber(cfg("lyricAdvanceMs")) or 0
 end
 
 local function publishSnapshot()
@@ -1244,20 +701,27 @@ local function publishSnapshot()
     plainExcerpt = plainExcerpt(),
     currentLyricsSource = currentLyricsSource,
     barText = barText(),
-    tooltipText = tooltipText(),
+    tooltipRows = tooltipRows(),
     statusRole = statusRoleFor(fetchState),
     lyricRevision = lyricRevision,
+    -- Fill sweep: the widget extrapolates position from this anchor on its own
+    -- clock (noctalia.nowMs is shared wall time), so only rebases republish.
+    lineWords = currentLineWords(),
+    anchorPosMs = playhead.baseMs + lyricAdvanceMs(),
+    anchorAt = playhead.capturedAt,
+    anchorPlaying = playhead.ready and playhead.isPlaying,
   }
   local key = table.concat({
     snap.fetchState,
     snap.barText,
     snap.currentTranslation or "",
     snap.currentRomanization or "",
-    snap.tooltipText,
+    tooltipKey(snap.tooltipRows),
     snap.statusRole,
     tostring(snap.hasActiveTrack),
     tostring(snap.isPlaying),
     tostring(snap.lyricRevision),
+    tostring(anchorRevision),
   }, "|")
   if key == lastPublishedKey then
     return
@@ -1274,11 +738,7 @@ local function updateCurrentLine(force)
     end
     return
   end
-  local advance = tonumber(cfg("lyricAdvanceMs"))
-  if advance == nil then
-    advance = 0
-  end
-  local pos = math.max(0, estimatePositionMs() + advance)
+  local pos = math.max(0, estimatePositionMs() + lyricAdvanceMs())
   local nextIndex = findLineIndex(lyricsEntries, pos)
   if nextIndex ~= currentLineIndex or force then
     currentLineIndex = nextIndex
@@ -1357,85 +817,6 @@ local function enterLoading()
   resetLyricsState("loading")
 end
 
--- ── NetEase weapi ────────────────────────────────────────────────────────────
-
-local WEAPI_PRESET_KEY_HEX = "30436f4a556d365179773857386a7564"
-local WEAPI_IV_HEX = "30313032303330343035303630373038"
-local WEAPI_PUBKEY = table.concat({
-  "-----BEGIN PUBLIC KEY-----",
-  "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB",
-  "-----END PUBLIC KEY-----",
-}, "\n")
-
-local BASE62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-math.randomseed(os.time() + (os.clock() * 1e6) // 1)
-
-local function randomSecret()
-  local secret = {}
-  for _ = 1, 16 do
-    local idx = math.random(1, #BASE62)
-    table.insert(secret, BASE62:sub(idx, idx))
-  end
-  return table.concat(secret)
-end
-
-local function asciiHex(value)
-  local out = {}
-  for i = 1, #value do
-    table.insert(out, string.format("%02x", string.byte(value, i)))
-  end
-  return table.concat(out)
-end
-
-local function reverseString(value)
-  return string.reverse(value)
-end
-
-local function buildNeteaseEncryptCommand(payload)
-  local secretText = randomSecret()
-  local payloadText = noctalia.json.encode(payload) or "{}"
-  local secretHex = asciiHex(secretText)
-  local reversedSecret = reverseString(secretText)
-  local zeroByteCount = 128 - #secretText
-  local script = table.concat({
-    "set -eu",
-    "payload=" .. shellQuote(payloadText),
-    "secret_hex=" .. shellQuote(secretHex),
-    "reversed_secret=" .. shellQuote(reversedSecret),
-    'tmp_pub=$(mktemp)',
-    "trap 'rm -f \"$tmp_pub\"' EXIT HUP INT TERM",
-    "cat > \"$tmp_pub\" <<'NETEASE_PUBKEY'",
-    WEAPI_PUBKEY,
-    "NETEASE_PUBKEY",
-    "first=$(printf %s \"$payload\" | openssl enc -aes-128-cbc -K "
-      .. WEAPI_PRESET_KEY_HEX
-      .. " -iv "
-      .. WEAPI_IV_HEX
-      .. " -base64 -A | tr -d '=')",
-    "second=$(printf %s \"$first\" | openssl enc -aes-128-cbc -K \"$secret_hex\" -iv "
-      .. WEAPI_IV_HEX
-      .. " -base64 -A | tr -d '=')",
-    "enc_sec_key=$({ dd if=/dev/zero bs=1 count="
-      .. tostring(zeroByteCount)
-      .. ' 2>/dev/null; printf %s "$reversed_secret"; } | openssl pkeyutl -encrypt -pubin -inkey "$tmp_pub" -pkeyopt rsa_padding_mode:none | od -An -tx1 -v | tr -d \' \\n\')',
-    "printf '{\\\"params\\\":\\\"%s\\\",\\\"encSecKey\\\":\\\"%s\\\"}\\n' \"$second\" \"$enc_sec_key\"",
-  }, "\n")
-  return `sh -c {shellQuote(script)}`
-end
-
-local function parseNeteaseEncryptStdout(text)
-  local decoded = noctalia.json.decode(noctalia.string.trim(tostring(text or "")))
-  if type(decoded) ~= "table" then
-    return nil
-  end
-  local params = tostring(decoded.params or "")
-  local encSecKey = tostring(decoded.encSecKey or "")
-  if params == "" or not string.match(encSecKey, "^[0-9a-f]+$") or #encSecKey ~= 256 then
-    return nil
-  end
-  return { params = params, encSecKey = encSecKey }
-end
-
 -- ── Lyrics fetch orchestration ───────────────────────────────────────────────
 
 local function normalizeSource(sourceKey)
@@ -1461,447 +842,24 @@ local requestTimeoutMs = function()
   return math.max(1000, math.min(12000, t))
 end
 
--- noctalia.http returns false when the host refuses the request — there are only
--- kMaxAsyncHttpPerHost (8) in-flight slots per plugin, and a superseded fetch's
--- request keeps its slot until curl's 30s timeout fires, so skipping through an
--- album can exhaust them. A refused request never calls back, which would stall
--- the fetch until the watchdog trips; synthesize a failure so the chain advances
--- through the same path a real HTTP error takes.
-local function httpSend(request, callback)
-  if noctalia.http(request, callback) then
-    return
-  end
-  callback({ ok = false, status = 0, body = "" })
-end
-
-local function httpGet(url, headers, callback)
-  httpSend({
-    url = url,
-    method = "GET",
-    headers = headers,
-  }, callback)
-end
-
-local function httpPost(url, body, headers, callback)
-  httpSend({
-    url = url,
-    method = "POST",
-    body = body,
-    headers = headers,
-  }, callback)
-end
-
--- Guard every http callback: the body is attacker-shaped JSON and `res` may be
--- the synthetic failure above.
-local function httpOk(res)
-  return type(res) == "table"
-    and res.ok == true
-    and type(res.status) == "number"
-    and res.status >= 200
-    and res.status < 300
-end
-
-local function httpBody(res)
-  if type(res) ~= "table" then
-    return ""
-  end
-  return tostring(res.body or "")
-end
+local sourceCtx = {
+  qrcAvailable = function()
+    return qrcInflateSupported
+  end,
+  track = track,
+  isStale = isStale,
+  markFetchProgress = markFetchProgress,
+  enqueueParseJob = enqueueParseJob,
+  requestTimeoutMs = requestTimeoutMs,
+  log = log,
+}
+local fetchLrcLib = require("./sources/lrclib.luau")(sourceCtx)
+local fetchNetease = require("./sources/netease.luau")(sourceCtx)
+local fetchQQMusic = require("./sources/qqmusic.luau")(sourceCtx)
 
 -- forward decl
 local fetchNextSource
 local loadLyrics
-
-local function fetchLrcLib(cacheKey, token, callback)
-  local title = track.title
-  local artist = track.artist
-  local album = track.album
-  local duration = track.duration
-  if title == "" and artist == "" then
-    callback(nil)
-    return
-  end
-
-  local params = {
-    track_name = title,
-    artist_name = artist,
-  }
-  if album ~= "" then
-    params.album_name = album
-  end
-  if duration > 0 then
-    params.duration = tostring(duration)
-  end
-  local parts = {}
-  for k, v in pairs(params) do
-    if cleanText(v) ~= "" then
-      table.insert(parts, `{noctalia.string.urlEncode(k)}={noctalia.string.urlEncode(tostring(v))}`)
-    end
-  end
-  local exactUrl = "https://lrclib.net/api/get?" .. table.concat(parts, "&")
-
-  httpGet(exactUrl, { "Accept: application/json" }, function(res)
-    if isStale(token, cacheKey) then
-      callback(nil)
-      return
-    end
-    markFetchProgress()
-
-    -- LRCLib has no translation/romanization tracks, so only lrc/plain are set.
-    local function deliver(synced, plain)
-      if synced == "" and plain == "" then
-        callback(nil)
-        return
-      end
-      enqueueParseJob({
-        token = token,
-        cacheKey = cacheKey,
-        lrc = synced,
-        plain = plain,
-        finish = callback,
-      })
-    end
-
-    local exactSynced, exactPlain = "", ""
-    if httpOk(res) then
-      exactSynced, exactPlain = recordLyricTexts(noctalia.json.decode(httpBody(res)))
-      -- A synced hit on /api/get is authoritative; no need to also search.
-      if exactSynced ~= "" then
-        deliver(exactSynced, exactPlain)
-        return
-      end
-    end
-
-    local searchParams = {}
-    if title ~= "" then
-      searchParams.track_name = title
-    end
-    if artist ~= "" then
-      searchParams.artist_name = artist
-    end
-    if album ~= "" then
-      searchParams.album_name = album
-    end
-    local sp = {}
-    for k, v in pairs(searchParams) do
-      table.insert(sp, `{noctalia.string.urlEncode(k)}={noctalia.string.urlEncode(tostring(v))}`)
-    end
-
-    if #sp == 0 then
-      deliver(exactSynced, exactPlain)
-      return
-    end
-
-    local searchUrl = "https://lrclib.net/api/search?" .. table.concat(sp, "&")
-    httpGet(searchUrl, { "Accept: application/json" }, function(res2)
-      if isStale(token, cacheKey) then
-        callback(nil)
-        return
-      end
-      markFetchProgress()
-      if httpOk(res2) then
-        local data = noctalia.json.decode(httpBody(res2))
-        if type(data) == "table" then
-          local synced, plain = recordLyricTexts(selectBestLrcLibRecord(track, data))
-          if synced ~= "" or plain ~= "" then
-            deliver(synced, plain)
-            return
-          end
-        end
-      end
-      deliver(exactSynced, exactPlain)
-    end)
-  end)
-end
-
-local function neteaseWeApi(url, payload, cacheKey, token, callback)
-  if not noctalia.commandExists("openssl") then
-    callback(false, nil, "openssl missing")
-    return
-  end
-  local cmd = buildNeteaseEncryptCommand(payload)
-  local accepted = noctalia.runAsync(cmd, function(result)
-    if isStale(token, cacheKey) then
-      callback(false, nil, "stale")
-      return
-    end
-    markFetchProgress()
-    if not result or result.exitCode ~= 0 then
-      callback(false, nil, (result and result.stderr) or "encrypt failed")
-      return
-    end
-    local form = parseNeteaseEncryptStdout(result.stdout)
-    if not form then
-      callback(false, nil, "invalid encrypt output")
-      return
-    end
-    local body = `params={noctalia.string.urlEncode(form.params)}&encSecKey={noctalia.string.urlEncode(form.encSecKey)}`
-    httpPost(url, body, {
-      "Content-Type: application/x-www-form-urlencoded",
-      "Accept: application/json",
-      "Referer: https://music.163.com/",
-      "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 11_1_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/88.0.4324.87 Safari/537.36",
-    }, function(res)
-      if isStale(token, cacheKey) then
-        callback(false, nil, "stale")
-        return
-      end
-      markFetchProgress()
-      if not httpOk(res) then
-        callback(false, nil, `http {type(res) == "table" and res.status or "?"}`)
-        return
-      end
-      local data = noctalia.json.decode(httpBody(res))
-      callback(true, data, "")
-    end)
-  end, requestTimeoutMs() + 2000)
-  if not accepted then
-    callback(false, nil, "runAsync rejected")
-  end
-end
-
-local function fetchNetease(cacheKey, token, callback)
-  local keyword = track.title
-  if track.artist ~= "" and track.title ~= "" then
-    keyword = `{track.title} {track.artist}`
-  elseif track.artist ~= "" then
-    keyword = track.artist
-  end
-  if keyword == "" then
-    callback(nil)
-    return
-  end
-  neteaseWeApi("https://music.163.com/weapi/cloudsearch/pc", {
-    s = keyword,
-    type = 1,
-    offset = 0,
-    total = true,
-    limit = SEARCH_CANDIDATE_LIMIT,
-  }, cacheKey, token, function(ok, data)
-    if not ok or type(data) ~= "table" then
-      callback(nil)
-      return
-    end
-    if tonumber(data.code or 200) ~= 200 then
-      callback(nil)
-      return
-    end
-    local songs = data.result and data.result.songs
-    if type(songs) ~= "table" or #songs == 0 then
-      callback(nil)
-      return
-    end
-    local norms = makeTrackNorms(track)
-    local bestScore, bestId = -1, ""
-    local maxScan = math.min(#songs, SEARCH_CANDIDATE_LIMIT)
-    for i = 1, maxScan do
-      local song = songs[i]
-      local artists = {}
-      if type(song.ar) == "table" then
-        for _, ar in ipairs(song.ar) do
-          table.insert(artists, cleanText(ar and ar.name))
-        end
-      end
-      local score = scoreTrackCandidate(
-        norms,
-        cleanText(song.name),
-        artists,
-        cleanText(song.al and song.al.name),
-        tonumber(song.dt) or 0
-      )
-      if score > bestScore then
-        bestScore = score
-        bestId = cleanText(song.id)
-        if bestScore >= SCORE_EARLY_EXIT then
-          break
-        end
-      end
-    end
-    if bestId == "" or bestScore < 100 then
-      callback(nil)
-      return
-    end
-    neteaseWeApi("https://music.163.com/weapi/song/lyric", {
-      id = bestId,
-      lv = -1,
-      tv = -1,
-      rv = -1,
-      -- No kv: klyric (karaoke) is never used and only inflates the body that
-      -- json.decode has to chew through inside the http callback.
-      _nmclfl = 1,
-    }, cacheKey, token, function(ok2, lyricData)
-      if not ok2 or type(lyricData) ~= "table" then
-        callback(nil)
-        return
-      end
-      if tonumber(lyricData.code or 200) ~= 200 then
-        callback(nil)
-        return
-      end
-      enqueueParseJob({
-        token = token,
-        cacheKey = cacheKey,
-        lrc = tostring(lyricData.lrc and lyricData.lrc.lyric or ""),
-        tlyric = tostring(lyricData.tlyric and lyricData.tlyric.lyric or ""),
-        romalrc = tostring(lyricData.romalrc and lyricData.romalrc.lyric or ""),
-        finish = callback,
-      })
-    end)
-  end)
-end
-
-local function fetchQQMusic(cacheKey, token, callback)
-  local keyword = track.title
-  if track.artist ~= "" and track.title ~= "" then
-    keyword = `{track.artist} {track.title}`
-  elseif track.artist ~= "" then
-    keyword = track.artist
-  end
-  if keyword == "" then
-    callback(nil)
-    return
-  end
-  local searchBody = noctalia.json.encode({
-    comm = {
-      ct = 19,
-      cv = "1845",
-      v = "1003006",
-      os_ver = "12",
-      phonetype = "0",
-      devicelevel = "31",
-      tmeAppID = "qqmusiclight",
-      nettype = "NETWORK_WIFI",
-    },
-    req = {
-      module = "music.search.SearchCgiService",
-      method = "DoSearchForQQMusicLite",
-      param = {
-        query = keyword,
-        search_type = 0,
-        num_per_page = SEARCH_CANDIDATE_LIMIT,
-        page_num = 0,
-        nqc_flag = 0,
-        grp = 0,
-      },
-    },
-  }) or "{}"
-
-  httpPost("https://u.y.qq.com/cgi-bin/musicu.fcg", searchBody, {
-    "Accept: application/json",
-    "Content-Type: application/json",
-    "User-Agent: Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0)",
-  }, function(res)
-    if isStale(token, cacheKey) then
-      callback(nil)
-      return
-    end
-    markFetchProgress()
-    if not httpOk(res) then
-      callback(nil)
-      return
-    end
-    local data = noctalia.json.decode(httpBody(res))
-    if type(data) ~= "table" then
-      callback(nil)
-      return
-    end
-    local topCode = tonumber(data.code or 0)
-    local reqCode = tonumber(data.req and data.req.code or 0)
-    if topCode ~= 0 or reqCode ~= 0 then
-      callback(nil)
-      return
-    end
-    local songs = data.req and data.req.data and data.req.data.body and data.req.data.body.item_song
-    if type(songs) ~= "table" or #songs == 0 then
-      callback(nil)
-      return
-    end
-    local norms = makeTrackNorms(track)
-    local bestScore, bestMid = -1, ""
-    local maxScan = math.min(#songs, SEARCH_CANDIDATE_LIMIT)
-    for i = 1, maxScan do
-      local song = songs[i]
-      local artists = {}
-      if type(song.singer) == "table" then
-        for _, s in ipairs(song.singer) do
-          table.insert(artists, cleanText(s and s.name))
-        end
-      end
-      local durationMs = (tonumber(song.interval) or 0) * 1000
-      local score = scoreTrackCandidate(
-        norms,
-        cleanText(song.songname or song.name or song.title),
-        artists,
-        cleanText(song.albumname or (song.album and (song.album.name or song.album.title))),
-        durationMs
-      )
-      if score > bestScore then
-        bestScore = score
-        bestMid = cleanText(song.mid)
-        if bestScore >= SCORE_EARLY_EXIT then
-          break
-        end
-      end
-    end
-    if bestMid == "" or bestScore < 100 then
-      callback(nil)
-      return
-    end
-    local lyricUrl = "https://i.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?"
-      .. table.concat({
-        `songmid={noctalia.string.urlEncode(bestMid)}`,
-        "g_tk=5381",
-        "format=json",
-        "inCharset=utf8",
-        "outCharset=utf-8",
-        "nobase64=1",
-      }, "&")
-    httpGet(lyricUrl, {
-      "Accept: application/json",
-      "Referer: https://y.qq.com",
-    }, function(res2)
-      if isStale(token, cacheKey) then
-        callback(nil)
-        return
-      end
-      markFetchProgress()
-      if not httpOk(res2) then
-        callback(nil)
-        return
-      end
-      local payload = noctalia.json.decode(httpBody(res2))
-      if type(payload) ~= "table" then
-        callback(nil)
-        return
-      end
-      local code = tonumber(payload.code or 0)
-      local retcode = tonumber(payload.retcode or 0)
-      local subcode = tonumber(payload.subcode or 0)
-      if code ~= 0 or retcode ~= 0 or subcode ~= 0 then
-        callback(nil)
-        return
-      end
-      local trans = tostring(payload.trans or "")
-      local roma = tostring(payload.roma or "")
-      -- Some responses base64-encode when nobase64 is ignored; a body without a
-      -- timestamp tag is useless for a timed merge, so drop it.
-      if not string.find(trans, "%[%d") then
-        trans = ""
-      end
-      if not string.find(roma, "%[%d") then
-        roma = ""
-      end
-      enqueueParseJob({
-        token = token,
-        cacheKey = cacheKey,
-        lrc = tostring(payload.lyric or ""),
-        tlyric = trans,
-        romalrc = roma,
-        finish = callback,
-      })
-    end)
-  end)
-end
 
 local function fetchFromSource(sourceKey, cacheKey, token, callback)
   if sourceKey == "netease" then
@@ -2052,8 +1010,12 @@ end
 -- ── MPRIS polling ────────────────────────────────────────────────────────────
 
 local function applyActivePlayer(info)
-  if not info or not info.found then
+  local allowed = info ~= nil and info.found and playerAllowed(info.identity, info.desktopEntry)
+  if not allowed then
+    -- No player, or only a filtered one: drop the track but remember which
+    -- player is active so the tooltip/state stays truthful.
     local had = track.hasPlayer or track.hasActiveTrack
+    local found = info ~= nil and info.found
     track.hasPlayer = false
     track.hasActiveTrack = false
     track.title = ""
@@ -2061,34 +1023,11 @@ local function applyActivePlayer(info)
     track.album = ""
     track.duration = 0
     track.key = ""
-    track.busName = ""
-    track.identity = ""
-    track.desktopEntry = ""
+    track.busName = if found then info.busName else ""
+    track.identity = if found then info.identity else ""
+    track.desktopEntry = if found then info.desktopEntry else ""
     track.isPlaying = false
     if had then
-      trackEpoch += 1
-      resetLyricsState("idle")
-    else
-      publishSnapshot()
-    end
-    return
-  end
-
-  if not playerAllowed(info.identity, info.desktopEntry) then
-    local had = track.hasPlayer or track.hasActiveTrack
-    track.hasPlayer = false
-    track.hasActiveTrack = false
-    track.title = ""
-    track.artist = ""
-    track.album = ""
-    track.duration = 0
-    track.key = ""
-    track.busName = info.busName
-    track.identity = info.identity
-    track.desktopEntry = info.desktopEntry
-    track.isPlaying = false
-    if had then
-      trackEpoch += 1
       resetLyricsState("idle")
     else
       publishSnapshot()
@@ -2101,7 +1040,8 @@ local function applyActivePlayer(info)
     durationSec = math.floor((info.lengthMs / 1000) + 0.5)
   end
   local nextKey = buildTrackKey(info.title, info.artist, info.album)
-  local trackChanged = nextKey ~= track.key
+  local previousKey = track.key
+  local trackChanged = nextKey ~= previousKey
   local playingChanged = info.isPlaying ~= track.isPlaying
 
   track.hasPlayer = true
@@ -2119,9 +1059,18 @@ local function applyActivePlayer(info)
   track.desktopEntry = info.desktopEntry
   track.isPlaying = info.isPlaying
 
-  syncPlayhead(info.positionMs, info.isPlaying, trackChanged)
   if trackChanged then
-    trackEpoch += 1
+    -- Skipping to a new track starts at 0; joining one already playing (shell
+    -- start, player appears) starts from the host's guess. Either way the
+    -- player's own Position, polled right away, confirms or corrects it.
+    local guess = if previousKey == "" then info.positionMs else 0
+    setPlayheadBaseline(nextKey, guess, info.isPlaying, nowMs())
+    lastPosPollAt = 0
+  elseif playingChanged and playhead.ready then
+    setPlayheadBaseline(nextKey, estimatePositionMs(), info.isPlaying, nowMs())
+    lastPosPollAt = 0
+  end
+  if trackChanged then
     -- Prefer cache immediately so we don't flash "searching" on a known track.
     -- Network path still goes through the debounced schedule.
     local preferPlayer = cfg("preferPlayerLyrics")
@@ -2137,62 +1086,224 @@ local function applyActivePlayer(info)
       scheduleLyricsRefresh(false)
     end
   elseif not track.hasActiveTrack then
-    resetLyricsState("no-track")
+    if fetchState ~= "no-track" then
+      resetLyricsState("no-track")
+    end
   elseif playingChanged then
     updateCurrentLine(false)
   end
   publishSnapshot()
 end
 
+-- Remembered player. The host's active player can move to a filtered one
+-- (pausing SPlayer hands it to a browser tab) or to none. Instead of going idle,
+-- keep following our last allowed player directly over busctl until it goes away
+-- or the host picks another allowed player.
+local pinned = false
+
+-- With nothing to remember yet (plugin start, or the host had a browser tab
+-- active all along), look through every player for an allowed one, preferring
+-- one that is playing. Its position here is only the cold-start guess; the
+-- player's own Position takes over on the next poll.
+local PLAYER_SCAN_MS = 2000
+local lastPlayerScanAt = 0
+local playerScanInFlight = false
+
+local function pickAllowedPlayer(stdout)
+  local decoded = noctalia.json.decode(stdout)
+  local list = type(decoded) == "table" and type(decoded.data) == "table" and decoded.data[1]
+  if type(list) ~= "table" then
+    return nil
+  end
+  local best = nil
+  for _, raw in ipairs(list) do
+    local p = {}
+    for k, node in pairs(raw) do
+      p[k] = variantData(node)
+    end
+    local identity, desktopEntry = cleanText(p.identity), cleanText(p.desktop_entry)
+    local title = cleanText(p.title)
+    if title ~= "" and playerAllowed(identity, desktopEntry) then
+      local artists = {}
+      for _, a in ipairs(if type(p.artists) == "table" then p.artists else {}) do
+        local name = cleanText(a)
+        if name ~= "" then
+          table.insert(artists, name)
+        end
+      end
+      local info = {
+        found = true,
+        busName = cleanText(p.bus_name),
+        identity = identity,
+        desktopEntry = desktopEntry,
+        title = title,
+        artist = table.concat(artists, ", "),
+        album = cleanText(p.album),
+        positionMs = math.max(0, math.floor((tonumber(p.position_us) or 0) / 1000)),
+        lengthMs = math.max(0, math.floor((tonumber(p.length_us) or 0) / 1000)),
+        isPlaying = cleanText(p.playback_status) == "Playing",
+      }
+      if info.isPlaying then
+        return info
+      end
+      best = best or info
+    end
+  end
+  return best
+end
+
+local function scanForAllowedPlayer(hostInfo)
+  local t = nowMs()
+  if playerScanInFlight or t - lastPlayerScanAt < PLAYER_SCAN_MS then
+    return
+  end
+  lastPlayerScanAt = t
+  playerScanInFlight = true
+  local accepted = noctalia.runAsync({
+    "busctl", "--user", "call", "dev.noctalia.Mpris", "/dev/noctalia/Mpris",
+    "dev.noctalia.Mpris", "GetPlayers", "--json=short",
+  }, function(result)
+    playerScanInFlight = false
+    if track.hasActiveTrack then
+      return -- something took over meanwhile
+    end
+    local info = if result and result.exitCode == 0 then pickAllowedPlayer(result.stdout or "") else nil
+    if info ~= nil then
+      pinned = true
+      applyActivePlayer(info)
+    else
+      applyActivePlayer(hostInfo)
+    end
+  end, 2000)
+  if not accepted then
+    playerScanInFlight = false
+  end
+end
+
 local function pollActivePlayer()
-  if activePollInFlight then
+  local info = readActivePlayer()
+  local allowed = info.found and playerAllowed(info.identity, info.desktopEntry)
+  if allowed then
+    pinned = false
+    applyActivePlayer(info)
+    return
+  end
+  if track.hasActiveTrack and track.busName ~= "" and info.busName ~= track.busName then
+    pinned = true
+    return
+  end
+  pinned = false
+  if not track.hasActiveTrack then
+    scanForAllowedPlayer(info)
+    return
+  end
+  applyActivePlayer(info)
+end
+
+-- Position comes from the player itself, not the host. Noctalia's MprisService
+-- normalizes positions with a per-track offset ("previous track continuation"
+-- heuristic) that can stick for a whole song and leave the host clock minutes
+-- behind the player (seen with SPlayer-Next: player 228s, host 123s).
+-- One busctl call reads Position and PlaybackStatus together.
+local posPollInFlight = false
+local busctlMissingNotified = false
+
+-- `busctl get-property ... --json=short` prints one JSON value per line, in the
+-- order the properties were requested.
+local function parsePropertyLines(stdout)
+  local values = {}
+  for line in string.gmatch(stdout, "[^\n]+") do
+    local decoded = noctalia.json.decode(line)
+    table.insert(values, if type(decoded) == "table" then decoded.data else nil)
+  end
+  return values
+end
+
+-- While pinned, the host no longer reports this player, so read its track too.
+local function pinnedTrackInfo(busName, isPlaying, positionMs, metaData)
+  if type(metaData) ~= "table" then
+    return nil
+  end
+  local meta = {}
+  for key, node in pairs(metaData) do
+    meta[key] = variantData(node)
+  end
+  local artists = {}
+  if type(meta["xesam:artist"]) == "table" then
+    for _, a in ipairs(meta["xesam:artist"]) do
+      local name = cleanText(a)
+      if name ~= "" then
+        table.insert(artists, name)
+      end
+    end
+  end
+  return {
+    found = true,
+    busName = busName,
+    identity = track.identity,
+    desktopEntry = track.desktopEntry,
+    title = cleanText(meta["xesam:title"]),
+    artist = table.concat(artists, ", "),
+    album = cleanText(meta["xesam:album"]),
+    positionMs = positionMs,
+    lengthMs = math.max(0, math.floor((tonumber(meta["mpris:length"]) or 0) / 1000)),
+    isPlaying = isPlaying,
+  }
+end
+
+local function pollPosition()
+  if posPollInFlight or not track.hasActiveTrack or track.busName == "" then
     return
   end
   if not noctalia.commandExists("busctl") then
-    if not missingDepsNotified then
-      missingDepsNotified = true
+    if not busctlMissingNotified then
+      busctlMissingNotified = true
       noctalia.notifyError(noctalia.tr("errors.plugin_title"), noctalia.tr("errors.busctl_missing"))
     end
     return
   end
-  activePollInFlight = true
-  local accepted = noctalia.runAsync(BUSCTL_ACTIVE, function(result)
-    activePollInFlight = false
-    -- Transient failures must not wipe a healthy track (would flash idle/hide).
-    if not result or result.exitCode ~= 0 then
-      return
-    end
-    local info, err = parseGetActivePlayerJson(result.stdout or "")
-    if not info then
-      log(`GetActivePlayer parse failed: {err or "?"}`)
-      return
-    end
-    applyActivePlayer(info)
-  end, 3000)
-  if not accepted then
-    activePollInFlight = false
-  end
-end
-
-local function pollPosition()
-  if posPollInFlight or not track.hasActiveTrack or not track.isPlaying then
-    return
-  end
   posPollInFlight = true
-  local epoch = trackEpoch
-  local accepted = noctalia.runAsync(BUSCTL_POS, function(result)
+  local key, busName, wasPinned = track.key, track.busName, pinned
+  local argv = {
+    "busctl", "--user", "get-property", busName, "/org/mpris/MediaPlayer2",
+    "org.mpris.MediaPlayer2.Player", "Position", "PlaybackStatus",
+  }
+  if wasPinned then
+    table.insert(argv, "Metadata")
+  end
+  table.insert(argv, "--json=short")
+  local sentAt = nowMs()
+  local accepted = noctalia.runAsync(argv, function(result)
     posPollInFlight = false
-    if epoch ~= trackEpoch then
+    if key ~= track.key or busName ~= track.busName then
       return
     end
     if not result or result.exitCode ~= 0 then
+      -- The remembered player is gone (closed / crashed): let the host decide.
+      if wasPinned and pinned then
+        pinned = false
+        applyActivePlayer(readActivePlayer())
+      end
       return
     end
-    local posMs = parseGetPositionJson(result.stdout or "")
-    if posMs == nil then
+    local values = parsePropertyLines(result.stdout or "")
+    local us = tonumber(values[1])
+    if us == nil or us < 0 then
       return
     end
-    syncPlayhead(posMs, track.isPlaying, false)
+    local positionMs = math.floor(us / 1000)
+    local isPlaying = if type(values[2]) == "string" then values[2] == "Playing" else track.isPlaying
+    if wasPinned and pinned then
+      local info = pinnedTrackInfo(busName, isPlaying, positionMs, values[3])
+      if info ~= nil and buildTrackKey(info.title, info.artist, info.album) ~= key then
+        applyActivePlayer(info) -- track changed while paused in the background
+        return
+      end
+    end
+    -- The player answered somewhere inside the round trip; split the difference.
+    local sampledAt = sentAt + math.floor((nowMs() - sentAt) / 2)
+    track.isPlaying = isPlaying
+    syncPlayhead(positionMs, isPlaying, sampledAt)
     updateCurrentLine(false)
     publishSnapshot()
   end, 2000)
@@ -2232,7 +1343,6 @@ function onConfigChanged()
   local fp = lyricsConfigFingerprint()
   local changed = fp ~= lastLyricsFetchFp
   lastLyricsFetchFp = fp
-  lastLyricsConfigFp = fp
 
   if not changed then
     updateCurrentLine(true)
@@ -2253,14 +1363,23 @@ function onConfigChanged()
   publishSnapshot()
 end
 
+-- After system sleep the player may have moved on (or been closed) and any
+-- in-flight lyrics request is likely dead. Let the next player sample rebase the
+-- playhead without confirmation, poll at once, and retry an unfinished fetch.
+function onResume()
+  playhead.trustNext = true
+  lastActivePollAt = 0
+  lastPosPollAt = 0
+  if fetchState == "loading" or fetchState == "error" then
+    resetRetryBudget()
+    scheduleLyricsRefresh(true)
+  end
+end
+
 -- ── Tick ─────────────────────────────────────────────────────────────────────
 
 function update()
   noctalia.setUpdateInterval(TICK_MS)
-  -- Only advance the tick-clock fallback when /proc/uptime is unavailable.
-  if not useProcUptime then
-    wallMs += TICK_MS
-  end
 
   -- update() gets 12ms of thread CPU (kUpdateBudget), less than a callback does.
   -- When a parse slice runs, give it the whole tick: polling and publishing can
@@ -2278,10 +1397,9 @@ function update()
     lastActivePollAt = t
     pollActivePlayer()
   end
-  -- Prefer frequent GetPositionActive while lyrics are live: host projection is
-  -- more accurate than long local interpolation.
-  local posInterval = if fetchState == "ready" then POS_POLL_MS else 500
-  if track.hasActiveTrack and track.isPlaying and (t - lastPosPollAt) >= posInterval then
+  -- Resync often while playing; slower while paused so seeks still show up.
+  local posInterval = if track.isPlaying then POS_POLL_MS else PAUSED_POS_POLL_MS
+  if track.hasActiveTrack and (t - lastPosPollAt) >= posInterval then
     lastPosPollAt = t
     pollPosition()
   end
@@ -2293,9 +1411,6 @@ function update()
 end
 
 -- bootstrap
-if not noctalia.commandExists("busctl") and not missingDepsNotified then
-  missingDepsNotified = true
-  noctalia.notifyError(noctalia.tr("errors.plugin_title"), noctalia.tr("errors.busctl_missing"))
-end
+probeQrcInflate()
 publishSnapshot()
 pollActivePlayer()

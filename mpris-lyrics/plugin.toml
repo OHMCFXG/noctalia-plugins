@@ -1,7 +1,7 @@
 # MPRIS Lyrics — bar-synced lyrics for the active media player.
 # Logic lives in a headless [[service]]; the bar [[widget]] is a thin client
-# over noctalia.state. Track metadata and position come from Noctalia's own
-# D-Bus control plane (dev.noctalia.Mpris), not a reimplemented MPRIS client.
+# over noctalia.state. Track metadata comes from noctalia.mediaPlayer(); the
+# lyric clock follows the player's own MPRIS Position (busctl).
 #
 # Settings scopes:
 # - [[setting]]        plugin-level → Settings → Plugins gear
@@ -11,8 +11,8 @@
 
 id           = "0x1ce/mpris-lyrics"
 name         = "MPRIS Lyrics"
-version      = "1.2.1"
-plugin_api   = 3
+version      = "1.3.0"
+plugin_api   = 51
 author       = "0x1ce"
 license      = "MIT"
 icon         = "music"
@@ -92,15 +92,6 @@ entry = "widget.luau"
   # ── Instance presentation (per bar placement) ────────────────────────────
 
   [[widget.setting]]
-  key = "barMaxWidth"
-  type = "int"
-  label_key = "settings.bar_width.label"
-  description_key = "settings.bar_width.description"
-  default = 180
-  min = 60
-  max = 640
-
-  [[widget.setting]]
   key = "barWidthMode"
   type = "select"
   label_key = "settings.bar_width_mode.label"
@@ -110,6 +101,16 @@ entry = "widget.luau"
     { value = "adaptive", label_key = "settings.bar_width_mode.options.adaptive" },
     { value = "fixed", label_key = "settings.bar_width_mode.options.fixed" },
   ]
+
+  [[widget.setting]]
+  key = "barMaxWidth"
+  type = "int"
+  label_key = "settings.bar_width.label"
+  description_key = "settings.bar_width.description"
+  default = 180
+  min = 60
+  max = 640
+  visible_when = { key = "barWidthMode", values = ["fixed"] }
 
   [[widget.setting]]
   key = "textAlign"
@@ -154,6 +155,13 @@ entry = "widget.luau"
   default = 3
   min = 0
   max = 32
+
+  [[widget.setting]]
+  key = "lyricFill"
+  type = "bool"
+  label_key = "settings.lyric_fill.label"
+  description_key = "settings.lyric_fill.description"
+  default = true
 
   [[widget.setting]]
   key = "showSecondaryLine"

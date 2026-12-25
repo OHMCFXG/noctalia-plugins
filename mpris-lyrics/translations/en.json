@@ -7,15 +7,10 @@
     "plain": "Lyrics found, but not time-coded",
     "empty": "No lyrics found",
     "error": "Lyrics unavailable",
-    "state_prefix": "State: {state}",
-    "source_prefix": "Source: {source}",
     "source_netease": "NetEase Music",
     "source_qqmusic": "QQ Music",
     "source_lrclib": "LRCLib",
     "source_player": "Player"
-  },
-  "actions": {
-    "refresh": "Refresh Lyrics"
   },
   "errors": {
     "plugin_title": "MPRIS Lyrics",
@@ -23,21 +18,21 @@
   },
   "settings": {
     "player_filter_mode": {
-      "label": "Player Filter Mode",
-      "description": "Ignore or only allow matching players.",
+      "label": "Player Filter",
+      "description": "Ignore some players so a browser tab does not take over the lyrics.",
       "options": {
-        "off": "Off",
-        "blacklist": "Blacklist",
-        "whitelist": "Whitelist"
+        "off": "No filter",
+        "blacklist": "Ignore listed players",
+        "whitelist": "Only use listed players"
       }
     },
     "player_filter_list": {
-      "label": "Player Filter Rules",
-      "description": "Case-insensitive substring rules matched against player identity and desktop entry."
+      "label": "Filter List",
+      "description": "Matched against the player name or app ID. Partial, case-insensitive match."
     },
     "primary_source": {
-      "label": "Preferred Online Source",
-      "description": "Tried first when fetching lyrics online. Others are used as fallback.",
+      "label": "Preferred Lyrics Source",
+      "description": "Tried first. Other sources are used when it has no lyrics.",
       "options": {
         "netease": "NetEase Music",
         "qqmusic": "QQ Music",
@@ -45,81 +40,92 @@
       }
     },
     "prefer_player_lyrics": {
-      "label": "Prefer Player-Embedded Lyrics",
-      "description": "If the player exposes lyrics over MPRIS (e.g. xesam:asText), use them before NetEase/QQ/LRCLib."
+      "label": "Prefer Player Lyrics",
+      "description": "Use lyrics provided by the player itself when available; otherwise search online."
     },
     "timeout": {
-      "label": "Network Timeout",
-      "description": "Abort a lyrics request after this many milliseconds (also used for related encrypt steps)."
+      "label": "NetEase Encryption Timeout",
+      "description": "Time limit for the NetEase request encryption step (ms). Rarely needs changing."
     },
     "advance": {
-      "label": "Lyric Timing Offset",
-      "description": "Milliseconds to shift lyrics earlier (positive) or later (negative). Usually leave at 0."
+      "label": "Lyrics Offset",
+      "description": "Show lyrics earlier (positive) or later (negative), in ms. Adjust only if lyrics are consistently early or late."
     },
     "show_secondary_line": {
-      "label": "Show Translation / Romanization",
-      "description": "Under the main lyric, show a smaller dimmer line for translation or romanization when the source provides it (NetEase/QQ)."
+      "label": "Show Second Line",
+      "description": "Show the translation or romanization in smaller text under the lyric, when the source provides it."
     },
     "secondary_line_content": {
-      "label": "Extra Line Content",
-      "description": "What the smaller line under the lyric should show.",
+      "label": "Second Line Content",
+      "description": "What the second line shows.",
       "options": {
-        "translation": "Chinese translation",
-        "romanization": "Romanization / pronunciation"
+        "translation": "Translation",
+        "romanization": "Romanization"
       }
     },
     "bar_width": {
-      "label": "Max Width",
-      "description": "Locked width in fixed mode (px). Not used as a hard cap in adaptive mode."
+      "label": "Fixed Width",
+      "description": "Used when Width Mode is Fixed (px)."
     },
     "bar_width_mode": {
       "label": "Width Mode",
-      "description": "Adaptive grows with the lyric (no ellipsis). Fixed locks width and ellipsizes overflow.",
+      "description": "Adaptive: follows the lyric length and shows it in full. Fixed: constant width, long lines end with an ellipsis.",
       "options": {
-        "adaptive": "Adaptive (full text)",
-        "fixed": "Fixed (ellipsis)"
+        "adaptive": "Adaptive",
+        "fixed": "Fixed"
       }
     },
     "bar_hide": {
       "label": "Hide When Idle",
-      "description": "Hide this widget when no track is active."
+      "description": "Hide the widget when nothing is playing."
     },
     "bar_dot": {
       "label": "Status Dot",
-      "description": "Colored dot before the lyric for loading/ready/error state."
+      "description": "A dot before the lyric whose color shows searching, ready, or error."
     },
     "secondary_primary_font_size": {
-      "label": "Main Lyric Size (when extra line is on)",
-      "description": "Font size of the main lyric while the extra line is visible."
+      "label": "Lyric Font Size",
+      "description": "Font size of the main lyric when two lines are shown."
     },
     "secondary_font_size": {
-      "label": "Extra Line Font Size",
-      "description": "Font size of the translation/romanization line."
+      "label": "Second Line Font Size",
+      "description": "Font size of the translation or romanization."
     },
     "secondary_line_gap": {
-      "label": "Gap Between Main and Extra Line",
-      "description": "Vertical spacing between the two lines. Negative values pull them closer (can reduce clipping on short bars)."
+      "label": "Line Spacing",
+      "description": "Distance between the two lines. Negative values tighten them, which helps on short bars."
     },
     "secondary_opacity": {
-      "label": "Extra Line Opacity",
-      "description": "How strong the extra line looks (30 = faint, 100 = full)."
+      "label": "Second Line Opacity",
+      "description": "How strong the second line looks: 30 is faint, 100 is opaque."
     },
     "padding_left": {
       "label": "Left Padding",
-      "description": "Space inside the capsule on the left (px)."
+      "description": "Space on the left inside the widget (px)."
     },
     "padding_right": {
       "label": "Right Padding",
-      "description": "Space inside the capsule on the right (px)."
+      "description": "Space on the right inside the widget (px)."
     },
     "text_align": {
-      "label": "Text Alignment",
-      "description": "Left / center / right for lyric text. Clearest with fixed width when text is ellipsized.",
+      "label": "Alignment",
+      "description": "Lyric alignment inside the widget. Applies with fixed width or two lines.",
       "options": {
         "left": "Left",
         "center": "Center",
         "right": "Right"
       }
+    },
+    "lyric_fill": {
+      "label": "Word Highlight",
+      "description": "Fill each word with the accent color as it is sung. Works only when the source provides word timing (some NetEase and QQ Music songs)."
     }
+  },
+  "tooltip": {
+    "title": "Title",
+    "artist": "Artist",
+    "player": "Player",
+    "state": "State",
+    "source": "Source"
   }
 }

@@ -7,15 +7,10 @@
     "plain": "找到了歌词，但没有时间轴",
     "empty": "没有找到歌词",
     "error": "歌词暂时不可用",
-    "state_prefix": "状态：{state}",
-    "source_prefix": "来源：{source}",
     "source_netease": "网易云音乐",
     "source_qqmusic": "QQ 音乐",
     "source_lrclib": "LRCLib",
     "source_player": "播放器"
-  },
-  "actions": {
-    "refresh": "重新获取歌词"
   },
   "errors": {
     "plugin_title": "MPRIS 歌词",
@@ -23,21 +18,21 @@
   },
   "settings": {
     "player_filter_mode": {
-      "label": "播放器过滤模式",
-      "description": "选择忽略匹配播放器，或只允许匹配播放器。",
+      "label": "播放器过滤",
+      "description": "选择是否忽略某些播放器，避免浏览器等抢占歌词。",
       "options": {
-        "off": "关闭",
-        "blacklist": "黑名单",
-        "whitelist": "白名单"
+        "off": "不过滤",
+        "blacklist": "忽略列表中的播放器",
+        "whitelist": "只用列表中的播放器"
       }
     },
     "player_filter_list": {
-      "label": "播放器过滤规则",
-      "description": "大小写不敏感的子串规则，匹配播放器 identity 与 desktop entry。"
+      "label": "过滤列表",
+      "description": "按播放器名称或应用 ID 匹配，包含即命中，不区分大小写。"
     },
     "primary_source": {
-      "label": "首选在线歌词源",
-      "description": "在线搜索时优先尝试的来源，其余作为后备。",
+      "label": "首选歌词源",
+      "description": "优先从这里获取歌词，找不到时自动尝试其他来源。",
       "options": {
         "netease": "网易云音乐",
         "qqmusic": "QQ 音乐",
@@ -45,81 +40,92 @@
       }
     },
     "prefer_player_lyrics": {
-      "label": "优先使用播放器自带歌词",
-      "description": "若播放器通过 MPRIS 提供歌词（如 xesam:asText），则优先于网易/QQ/LRCLib。"
+      "label": "优先用播放器自带歌词",
+      "description": "播放器本身提供歌词时优先使用，没有时再联网搜索。"
     },
     "timeout": {
-      "label": "网络超时",
-      "description": "歌词请求超过该毫秒数则中止（相关加密步骤也参考此值）。"
+      "label": "网易云加密超时",
+      "description": "网易云请求加密步骤的时间上限（毫秒）。一般无需修改。"
     },
     "advance": {
-      "label": "歌词时间偏移",
-      "description": "毫秒。正数让歌词更早出现，负数更晚。一般保持 0 即可。"
+      "label": "歌词提前量",
+      "description": "让歌词提前（正数）或延后（负数）显示，单位毫秒。歌词总是偏快或偏慢时再调。"
     },
     "show_secondary_line": {
-      "label": "显示翻译 / 罗马音",
-      "description": "在主歌词下方显示更小、更淡的一行：翻译或罗马音（网易/QQ 有数据时）。"
+      "label": "显示第二行",
+      "description": "在歌词下方用更小的字显示翻译或罗马音（歌词源提供时）。"
     },
     "secondary_line_content": {
-      "label": "附加行内容",
-      "description": "主歌词下方那一行显示什么。",
+      "label": "第二行内容",
+      "description": "选择第二行显示的内容。",
       "options": {
-        "translation": "中文翻译",
-        "romanization": "罗马音 / 读音"
+        "translation": "翻译",
+        "romanization": "罗马音"
       }
     },
     "bar_width": {
-      "label": "最大宽度",
-      "description": "固定模式下的锁定宽度；自适应时此项不限制显示（像素）。"
+      "label": "固定宽度",
+      "description": "宽度模式为「固定」时使用（像素）。"
     },
     "bar_width_mode": {
       "label": "宽度模式",
-      "description": "自适应：随歌词变长变短，不省略。固定：锁定宽度，过长显示省略号。",
+      "description": "自适应：随歌词长短变化，完整显示。固定：宽度不变，过长的部分显示省略号。",
       "options": {
-        "adaptive": "自适应（完整显示）",
-        "fixed": "固定（过长省略）"
+        "adaptive": "自适应",
+        "fixed": "固定"
       }
     },
     "bar_hide": {
       "label": "空闲时隐藏",
-      "description": "没有活动曲目时隐藏本小部件。"
+      "description": "没有播放中的歌曲时隐藏小部件。"
     },
     "bar_dot": {
-      "label": "状态点",
-      "description": "歌词前的彩色圆点，表示加载/就绪/错误等状态。"
+      "label": "状态指示点",
+      "description": "在歌词前显示圆点，颜色表示搜索中、已就绪或出错。"
     },
     "secondary_primary_font_size": {
-      "label": "主歌词字号（开启附加行时）",
-      "description": "显示附加行时，主歌词的字号。"
+      "label": "主歌词字号",
+      "description": "显示两行时主歌词的字号。"
     },
     "secondary_font_size": {
-      "label": "附加行字号",
-      "description": "翻译/罗马音那一行的字号。"
+      "label": "第二行字号",
+      "description": "翻译或罗马音的字号。"
     },
     "secondary_line_gap": {
-      "label": "主行与附加行间距",
-      "description": "两行之间的垂直间距。负数会拉近（短 bar 可减轻裁切）。"
+      "label": "行间距",
+      "description": "两行之间的距离。负数让两行更紧凑，bar 较矮时可避免被裁切。"
     },
     "secondary_opacity": {
-      "label": "附加行不透明度",
-      "description": "附加行的深浅（30 很淡，100 最深）。"
+      "label": "第二行不透明度",
+      "description": "第二行的浓淡，30 最淡，100 不透明。"
     },
     "padding_left": {
-      "label": "左边距",
-      "description": "胶囊内左侧留白（像素）。"
+      "label": "左内边距",
+      "description": "小部件内左侧留白（像素）。"
     },
     "padding_right": {
-      "label": "右边距",
-      "description": "胶囊内右侧留白（像素）。"
+      "label": "右内边距",
+      "description": "小部件内右侧留白（像素）。"
     },
     "text_align": {
-      "label": "文本对齐",
-      "description": "歌词水平对齐。固定宽度且文字被省略时，左对齐通常更自然。",
+      "label": "对齐方式",
+      "description": "歌词在小部件内的对齐。固定宽度或显示两行时生效。",
       "options": {
         "left": "左对齐",
         "center": "居中",
         "right": "右对齐"
       }
+    },
+    "lyric_fill": {
+      "label": "逐字高亮",
+      "description": "随演唱进度逐字填充强调色。仅在歌词源提供逐字时间时生效（网易云、QQ 音乐的部分歌曲）。"
     }
+  },
+  "tooltip": {
+    "title": "歌曲",
+    "artist": "歌手",
+    "player": "播放器",
+    "state": "状态",
+    "source": "来源"
   }
 }

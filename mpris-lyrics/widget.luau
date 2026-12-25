@@ -45,21 +45,14 @@ local DEFAULT_ROW_GAP = 6
 local TWO_LINE_ROW_GAP = 3
 
 local barThickness = DEFAULT_BAR_THICKNESS
-local thicknessRefreshLeft = 0
 
+-- Reading through getSetting also subscribes: the host calls onConfigChanged
+-- when the path changes, so no polling is needed. Assumes the bar named
+-- "default" (per-monitor overrides are not followed).
 local function readBarThickness()
-  local paths = {
-    noctalia.expandPath("~/.local/state/noctalia/settings.toml"),
-    noctalia.expandPath("~/.config/noctalia/config.toml"),
-  }
-  for _, path in ipairs(paths) do
-    local raw = noctalia.readFile(path)
-    if type(raw) == "string" then
-      local t = tonumber(string.match(raw, "thickness%s*=%s*(%d+)"))
-      if t ~= nil and t >= 16 and t <= 96 then
-        return t
-      end
-    end
+  local value = tonumber(noctalia.getSetting("bar.default.thickness"))
+  if value ~= nil and value >= 16 and value <= 96 then
+    return value
   end
   return DEFAULT_BAR_THICKNESS
 end
@@ -166,7 +159,6 @@ end
 local function makeLabel(text, opts)
   local label = {
     text = text,
-    maxLines = 1,
     color = opts.color,
     textAlign = opts.textAlign,
   }
@@ -187,9 +179,53 @@ local function makeLabel(text, opts)
   if opts.opacity ~= nil then
     label.opacity = opts.opacity
   end
+  -- Current lyric line: primary colour sweeps across it word by word.
+  if opts.fillRanges ~= nil then
+    label.fillColor = "primary"
+    label.fillRanges = opts.fillRanges
+    label.fillProgress = opts.fillProgress
+    return ui.fillLabel(label)
+  end
+  label.maxLines = 1
   return ui.label(label)
 end
 
+-- ── Fill sweep ───────────────────────────────────────────────────────────────
+-- The service publishes the current line's word timing plus a playhead anchor;
+-- the widget extrapolates on its own clock so the sweep runs between snapshots.
+local FILL_TICK_MS = 66
+local IDLE_TICK_MS = 1000
+
+-- Returns fillRanges + fillProgress for the current line, or nil when the line
+-- has no word timing. words is flat { firstByte, lastByte, startMs, endMs, … };
+-- progress is "words fully sung" plus the fraction of the word being sung.
+local function fillState()
+  local words = snap.lineWords
+  if not cfgBool("lyricFill", true) or snap.fetchState ~= "ready" or type(words) ~= "table" or #words < 4 then
+    return nil
+  end
+  local anchorPos, anchorAt = tonumber(snap.anchorPosMs), tonumber(snap.anchorAt)
+  if anchorPos == nil or anchorAt == nil then
+    return nil
+  end
+  local pos = anchorPos
+  if snap.anchorPlaying then
+    pos += math.max(0, noctalia.nowMs() - anchorAt)
+  end
+  local ranges, progress = {}, 0
+  for i = 1, #words - 3, 4 do
+    table.insert(ranges, words[i])
+    table.insert(ranges, words[i + 1])
+    local startMs, endMs = words[i + 2], words[i + 3]
+    if pos >= endMs then
+      progress += 1
+    elseif pos > startMs and endMs > startMs then
+      progress += (pos - startMs) / (endMs - startMs)
+    end
+  end
+  -- Quantize so the render key only changes when the sweep visibly moves.
+  return ranges, math.floor(progress * 100 + 0.5) / 100
+end
 -- Force a layout width so host textAlign can shift ink inside the box.
 -- (label.width is ignored by the reconciler; stretch columns assign exact width.)
 local function forceWidthColumn(child, width)
@@ -203,7 +239,7 @@ local function forceWidthColumn(child, width)
   }, { child })
 end
 
-local function buildLyricColumn(main, extra, width, layout, fetchState)
+local function buildLyricColumn(main, extra, width, layout, fetchState, fillRanges, progress)
   local mainColor = if fetchState == "ready" or fetchState == "plain" then "on_surface" else "on_surface_variant"
   local align = layout.textAlign
   -- Fixed: cap + force box width for alignment/ellipsis.
@@ -215,6 +251,8 @@ local function buildLyricColumn(main, extra, width, layout, fetchState)
       maxWidth = cap,
       color = mainColor,
       textAlign = align,
+      fillRanges = fillRanges,
+      fillProgress = progress,
     })
     if layout.fixed then
       return forceWidthColumn(label, width)
@@ -226,6 +264,8 @@ local function buildLyricColumn(main, extra, width, layout, fetchState)
     maxWidth = cap,
     color = mainColor,
     textAlign = align,
+    fillRanges = fillRanges,
+    fillProgress = progress,
     fontSize = layout.primaryFontSize,
     fontWeight = "normal",
     baseline = "inkCentered",
@@ -292,6 +332,7 @@ local function render()
   local baseDot = statusDotSize()
   local dotSize = if layout.showExtra then math.max(5, math.floor(baseDot * 0.85 + 0.5)) else baseDot
   local textWidth, padL, padR = lyricColumnWidth(layout, dotSize)
+  local fillRanges, progress = fillState()
 
   local renderKey = table.concat({
     main,
@@ -310,6 +351,7 @@ local function render()
     tostring(padR),
     layout.textAlign,
     tostring(snap.fetchState or ""),
+    tostring(progress),
   }, "|")
   if renderKey == lastRenderKey then
     return
@@ -325,7 +367,7 @@ local function render()
   if layout.showDot then
     table.insert(children, statusDot(dotSize, color, snap.fetchState == "loading"))
   end
-  table.insert(children, buildLyricColumn(main, layout.extraText, textWidth, layout, snap.fetchState))
+  table.insert(children, buildLyricColumn(main, layout.extraText, textWidth, layout, snap.fetchState, fillRanges, progress))
   if padR > 0 then
     table.insert(children, spacer(padR))
   end
@@ -342,9 +384,9 @@ local function render()
   end
   barWidget.render(container(rowProps, children))
 
-  local tip = snap.tooltipText
-  if type(tip) == "string" and tip ~= "" then
-    barWidget.setTooltip(tip)
+  local rows = snap.tooltipRows
+  if type(rows) == "table" and #rows > 0 then
+    barWidget.setTooltip(rows)
   else
     barWidget.clearTooltip()
   end
@@ -355,19 +397,24 @@ noctalia.state.watch("snapshot", function(value)
   render()
 end)
 
+-- Snapshot changes arrive through state.watch and settings changes through
+-- onConfigChanged; the tick only drives the fill sweep while a line is playing.
 function update()
-  noctalia.setUpdateInterval(if snap.fetchState == "ready" then 100 else 250)
-  thicknessRefreshLeft -= 1
-  if thicknessRefreshLeft <= 0 then
-    barThickness = readBarThickness()
-    thicknessRefreshLeft = 50
+  local sweeping = snap.anchorPlaying and fillState() ~= nil
+  noctalia.setUpdateInterval(if sweeping then FILL_TICK_MS else IDLE_TICK_MS)
+  if sweeping then
+    render()
   end
+end
+
+function onConfigChanged()
+  barThickness = readBarThickness()
   render()
 end
 
 function onRightClick()
+  -- No toast: the status dot turns "searching" right away, which is feedback enough.
   noctalia.state.set("command", { op = "refresh", token = tostring(os.time()) })
-  noctalia.notify(noctalia.tr("actions.refresh"), snap.trackTitle or "")
 end
 
 function onIpc(event, _payload)
