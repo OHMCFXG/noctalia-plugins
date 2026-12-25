@@ -41,7 +41,7 @@
       "nowcast": "未来两小时",
       "hourly": "逐小时预报",
       "daily": "未来五天",
-      "air_quality": "空气质量",
+      "air_quality": "空气与日照",
       "life": "生活指数",
       "alerts": "天气预警"
     },
@@ -51,7 +51,10 @@
       "chart": "降水强度 · 未来两小时"
     },
     "hourly": {
-      "chart": "相对温度趋势 · 未来 24 小时"
+      "chart": "未来 24 小时",
+      "temperature": "温度",
+      "rain": "降水概率",
+      "point": "{time} · {temperature} · 降水概率 {rain}"
     },
     "daily": {
       "rain": "降水概率 {value}"
@@ -64,7 +67,6 @@
       "clouds": "云量",
       "dewpoint": "露点",
       "aqi": "AQI",
-      "pollutants": "污染物",
       "sunrise": "日出",
       "sunset": "日落"
     },
@@ -77,7 +79,8 @@
       "comfort": "舒适度",
       "dressing": "穿衣",
       "car_washing": "洗车",
-      "cold_risk": "感冒风险"
+      "cold_risk": "感冒风险",
+      "allergy": "过敏"
     },
     "footer": {
       "updated": "更新于 {time} · 数据来源：{source}",

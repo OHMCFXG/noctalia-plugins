@@ -41,7 +41,7 @@
       "nowcast": "Next two hours",
       "hourly": "Hourly forecast",
       "daily": "Five-day forecast",
-      "air_quality": "Air quality",
+      "air_quality": "Air & sun",
       "life": "Lifestyle indices",
       "alerts": "Weather alerts"
     },
@@ -51,7 +51,10 @@
       "chart": "Precipitation intensity · next 2 hours"
     },
     "hourly": {
-      "chart": "Relative temperature trend · next 24 hours"
+      "chart": "Next 24 hours",
+      "temperature": "Temperature",
+      "rain": "Rain chance",
+      "point": "{time} · {temperature} · Rain chance {rain}"
     },
     "daily": {
       "rain": "Rain chance {value}"
@@ -64,7 +67,6 @@
       "clouds": "Cloud cover",
       "dewpoint": "Dew point",
       "aqi": "AQI",
-      "pollutants": "Pollutants",
       "sunrise": "Sunrise",
       "sunset": "Sunset"
     },
@@ -77,7 +79,8 @@
       "comfort": "Comfort",
       "dressing": "Dressing",
       "car_washing": "Car wash",
-      "cold_risk": "Cold risk"
+      "cold_risk": "Cold risk",
+      "allergy": "Allergy"
     },
     "footer": {
       "updated": "Updated {time} · Source: {source}",

@@ -54,11 +54,6 @@ noctalia.state.watch("weather", function(value)
   render()
 end)
 
-function update()
-  noctalia.setUpdateInterval(60000)
-  render()
-end
-
 function onClick()
   noctalia.togglePanel(PANEL_ID)
 end

@@ -1,7 +1,10 @@
 --!nonstrict
 -- Caiyun Weather service: fetches one normalized snapshot for the widget and panel.
 
-local API_URL = "https://api.caiyunapp.com/v2.7/Y2FpeXVuIGFuZHJpb2QgYXBp/"
+local API_TOKEN = "Y2FpeXVuIGFuZHJpb2QgYXBp"
+local API_URL = "https://api.caiyunapp.com/v2.7/" .. API_TOKEN .. "/"
+-- The main forecast only carries five life indices; allergy comes from the rich life index API.
+local ALLERGY_URL = "https://api.caiyunapp.com/v1/lifeindex/?fields=AllergyIndex&token=" .. API_TOKEN
 local API_SUFFIX = "/weather?alert=true&unit=metric"
 local PRECIP_NONE = 0.031
 local PRECIP_LIGHT = 0.25
@@ -11,12 +14,16 @@ local DEFAULT_REFRESH_MINUTES = 10
 local MIN_REFRESH_MINUTES = 1
 local MAX_REFRESH_MINUTES = 120
 local UPDATE_INTERVAL_MS = 60000
+local RETRY_SECONDS = 60
 
 local requestInFlight = false
-local requestSerial = 0
 local lastFetchAt = 0
+local lastFetchFailed = false
 local lastConfigFingerprint = ""
 local lastGoodModel = nil
+-- Last allergy reading, kept across refreshes so the life index grid does not flicker.
+local allergy = nil
+local allergyFingerprint = ""
 
 local function cfg(key)
   return noctalia.getConfig(key)
@@ -71,8 +78,13 @@ local function percentText(value)
   return tostring(math.floor(n + 0.5)) .. "%"
 end
 
+-- Precipitation probability is already 0-100, unlike humidity and cloud rate.
 local function probabilityText(value)
-  return percentText(value)
+  local n = number(value)
+  if n == nil then
+    return "--"
+  end
+  return tostring(math.floor(n + 0.5)) .. "%"
 end
 
 local function pressureText(value)
@@ -125,74 +137,77 @@ local function timeLabelAfter(unixSeconds, tzshift, minutes)
   return string.format("%02d:%02d", clock.hour or 0, clock.min or 0)
 end
 
+local WEATHER_ICONS = {
+  CLEAR_DAY = "sun",
+  CLEAR_NIGHT = "moon",
+  PARTLY_CLOUDY_DAY = "cloud-sun",
+  PARTLY_CLOUDY_NIGHT = "haze-moon",
+  CLOUDY = "cloud",
+  LIGHT_RAIN = "cloud-rain",
+  MODERATE_RAIN = "cloud-rain",
+  HEAVY_RAIN = "cloud-storm",
+  STORM_RAIN = "cloud-storm",
+  LIGHT_SNOW = "snowflake",
+  MODERATE_SNOW = "snowflake",
+  HEAVY_SNOW = "snowflake",
+  STORM_SNOW = "snowflake",
+  HAIL = "cloud-storm",
+  SLEET = "cloud-snow",
+  FOG = "cloud-fog",
+  LIGHT_HAZE = "cloud-fog",
+  MODERATE_HAZE = "cloud-fog",
+  HEAVY_HAZE = "cloud-fog",
+  DUST = "wind",
+  SAND = "wind",
+  WIND = "wind",
+}
+
 local function weatherIcon(skycon)
-  local icons = {
-    CLEAR_DAY = "sun",
-    CLEAR_NIGHT = "moon",
-    PARTLY_CLOUDY_DAY = "cloud-sun",
-    PARTLY_CLOUDY_NIGHT = "haze-moon",
-    CLOUDY = "cloud",
-    LIGHT_RAIN = "cloud-rain",
-    MODERATE_RAIN = "cloud-rain",
-    HEAVY_RAIN = "cloud-storm",
-    STORM_RAIN = "cloud-storm",
-    LIGHT_SNOW = "snowflake",
-    MODERATE_SNOW = "snowflake",
-    HEAVY_SNOW = "snowflake",
-    STORM_SNOW = "snowflake",
-    HAIL = "cloud-storm",
-    SLEET = "cloud-snow",
-    FOG = "cloud-fog",
-    LIGHT_HAZE = "cloud-fog",
-    MODERATE_HAZE = "cloud-fog",
-    HEAVY_HAZE = "cloud-fog",
-    DUST = "wind",
-    SAND = "wind",
-    WIND = "wind",
-  }
-  return icons[skycon] or "cloud"
+  return WEATHER_ICONS[skycon] or "cloud"
 end
 
+local WEATHER_NAMES = {
+  CLEAR_DAY = "weather.condition.clear_day",
+  CLEAR_NIGHT = "weather.condition.clear_night",
+  PARTLY_CLOUDY_DAY = "weather.condition.partly_cloudy_day",
+  PARTLY_CLOUDY_NIGHT = "weather.condition.partly_cloudy_night",
+  CLOUDY = "weather.condition.cloudy",
+  LIGHT_RAIN = "weather.condition.light_rain",
+  MODERATE_RAIN = "weather.condition.moderate_rain",
+  HEAVY_RAIN = "weather.condition.heavy_rain",
+  STORM_RAIN = "weather.condition.storm_rain",
+  LIGHT_SNOW = "weather.condition.light_snow",
+  MODERATE_SNOW = "weather.condition.moderate_snow",
+  HEAVY_SNOW = "weather.condition.heavy_snow",
+  STORM_SNOW = "weather.condition.storm_snow",
+  HAIL = "weather.condition.hail",
+  SLEET = "weather.condition.sleet",
+  FOG = "weather.condition.fog",
+  LIGHT_HAZE = "weather.condition.light_haze",
+  MODERATE_HAZE = "weather.condition.moderate_haze",
+  HEAVY_HAZE = "weather.condition.heavy_haze",
+  DUST = "weather.condition.dust",
+  SAND = "weather.condition.sand",
+  WIND = "weather.condition.wind",
+}
+
 local function weatherText(skycon)
-  local names = {
-    CLEAR_DAY = "weather.condition.clear_day",
-    CLEAR_NIGHT = "weather.condition.clear_night",
-    PARTLY_CLOUDY_DAY = "weather.condition.partly_cloudy_day",
-    PARTLY_CLOUDY_NIGHT = "weather.condition.partly_cloudy_night",
-    CLOUDY = "weather.condition.cloudy",
-    LIGHT_RAIN = "weather.condition.light_rain",
-    MODERATE_RAIN = "weather.condition.moderate_rain",
-    HEAVY_RAIN = "weather.condition.heavy_rain",
-    STORM_RAIN = "weather.condition.storm_rain",
-    LIGHT_SNOW = "weather.condition.light_snow",
-    MODERATE_SNOW = "weather.condition.moderate_snow",
-    HEAVY_SNOW = "weather.condition.heavy_snow",
-    STORM_SNOW = "weather.condition.storm_snow",
-    HAIL = "weather.condition.hail",
-    SLEET = "weather.condition.sleet",
-    FOG = "weather.condition.fog",
-    LIGHT_HAZE = "weather.condition.light_haze",
-    MODERATE_HAZE = "weather.condition.moderate_haze",
-    HEAVY_HAZE = "weather.condition.heavy_haze",
-    DUST = "weather.condition.dust",
-    SAND = "weather.condition.sand",
-    WIND = "weather.condition.wind",
-  }
-  local key = names[skycon]
+  local key = WEATHER_NAMES[skycon]
   return key ~= nil and noctalia.tr(key) or noctalia.tr("weather.condition.unknown")
 end
+
+local WIND_DIRECTIONS = {
+  "north", "north_east", "east", "south_east",
+  "south", "south_west", "west", "north_west",
+}
 
 local function windDirection(degrees)
   local n = number(degrees)
   if n == nil then
     return "--"
   end
-  local directions = {
-    "north", "north_east", "east", "south_east",
-    "south", "south_west", "west", "north_west",
-  }
   local index = math.floor(((n % 360) + 22.5) / 45) % 8 + 1
-  return noctalia.tr("weather.wind." .. directions[index])
+  return noctalia.tr("weather.wind." .. WIND_DIRECTIONS[index])
 end
 
 local function array(value)
@@ -380,12 +395,15 @@ local function normalizeAlerts(result)
     local text = alertText(item)
     if text ~= "" then
       local title = ""
+      local level = 0
       if type(item) == "table" then
         title = cleanText(item.title or item.type or item.level)
+        level = tonumber(string.sub(cleanText(item.code), 3, 4)) or 0
       end
       table.insert(alerts, {
         title = title ~= "" and title or noctalia.tr("weather.alert"),
         text = text,
+        level = level,
       })
     end
   end
@@ -490,7 +508,23 @@ local function normalizeHourly(hourly, serverTime, tzshift)
     end
   end
 
-  return rows, normalizeSeries(temperatures, 24, startIndex, 8), graphLabels
+  -- Hover readout for the 24-hour graph; rain probability is drawn as a second line.
+  local points = {}
+  local rainGraph = {}
+  for index = startIndex, math.min(#temperatures, startIndex + 23) do
+    local item = temperatures[index]
+    if type(item) == "table" and number(item.value) ~= nil then
+      local rain = findByDatetime(precipitation, item.datetime) or {}
+      table.insert(points, {
+        time = isoTime(item.datetime),
+        temperatureText = compactTemperatureText(item.value),
+        rainProbabilityText = probabilityText(rain.probability),
+      })
+      table.insert(rainGraph, math.max(0, math.min(1, (number(rain.probability, 0) or 0) / 100)))
+    end
+  end
+
+  return rows, normalizeSeries(temperatures, 24, startIndex, 8), graphLabels, rainGraph, points
 end
 
 local function normalizeDaily(daily)
@@ -515,7 +549,8 @@ local function normalizeDaily(daily)
         condition = weatherText(sky.value),
         temperatureMin = number(temperature.min),
         temperatureMax = number(temperature.max),
-        temperatureText = temperatureText(temperature.min) .. " / " .. temperatureText(temperature.max),
+        temperatureMinText = compactTemperatureText(temperature.min),
+        temperatureMaxText = compactTemperatureText(temperature.max),
         rainProbability = number(rain.probability),
         rainProbabilityText = probabilityText(rain.probability),
         rainAmount = number(rain.max),
@@ -537,11 +572,15 @@ local function normalizeModel(payload)
   local location = array(payload.location)
   local skycon = cleanText(realtime.skycon)
   local wind = type(realtime.wind) == "table" and realtime.wind or {}
-  local hourlyRows, hourlyGraph, hourlyGraphLabels = normalizeHourly(hourly, serverTime, tzshift)
+  local hourlyRows, hourlyGraph, hourlyGraphLabels, hourlyRainGraph, hourlyPoints = normalizeHourly(hourly, serverTime, tzshift)
   local dailyRows = normalizeDaily(daily)
   local locationName = adcodeName(result)
   local airQuality = normalizeAirQuality(realtime)
   local precipitationGraph = normalizePrecipitationGraph(result.minutely)
+  local lifeIndex = normalizeLifeIndex(daily, realtime)
+  if allergy ~= nil and allergyFingerprint == configFingerprint() then
+    lifeIndex.allergy = allergy
+  end
 
   return {
     status = "ready",
@@ -591,9 +630,11 @@ local function normalizeModel(payload)
     hourly = hourlyRows,
     hourlyGraph = hourlyGraph,
     hourlyGraphLabels = hourlyGraphLabels,
+    hourlyRainGraph = hourlyRainGraph,
+    hourlyPoints = hourlyPoints,
     daily = dailyRows,
     airQuality = airQuality,
-    lifeIndex = normalizeLifeIndex(daily, realtime),
+    lifeIndex = lifeIndex,
     astronomy = {
       sunrise = type(array(daily.astro)[1]) == "table" and cleanText(array(daily.astro)[1].sunrise and array(daily.astro)[1].sunrise.time) or "--:--",
       sunset = type(array(daily.astro)[1]) == "table" and cleanText(array(daily.astro)[1].sunset and array(daily.astro)[1].sunset.time) or "--:--",
@@ -635,6 +676,8 @@ local function emptyModel(status, error, stale)
     hourly = {},
     hourlyGraph = {},
     hourlyGraphLabels = {},
+    hourlyRainGraph = {},
+    hourlyPoints = {},
     daily = {},
     airQuality = {},
     lifeIndex = {},
@@ -692,6 +735,39 @@ local function failureMessage(response, decodeError, apiError)
   return noctalia.tr("weather.errors.request_failed")
 end
 
+-- Best effort: on failure the panel just keeps the previous reading or omits the item.
+local function requestAllergy(latitude, longitude, fingerprint)
+  noctalia.http({
+    url = ALLERGY_URL .. "&lng=" .. numberText(longitude, 6) .. "&lat=" .. numberText(latitude, 6),
+    method = "GET",
+    headers = { "Accept: application/json" },
+  }, function(response)
+    if not response.ok or configFingerprint() ~= fingerprint or lastGoodModel == nil then
+      return
+    end
+    local payload = noctalia.json.decode(tostring(response.body or ""))
+    local items = type(payload) == "table" and type(payload.result) == "table" and payload.result.AllergyIndex
+    local item = type(items) == "table" and items[1] or nil
+    if type(item) ~= "table" or cleanText(item.desc) == "" then
+      return
+    end
+    allergy = { index = cleanText(item.level), desc = cleanText(item.desc) }
+    allergyFingerprint = fingerprint
+    lastGoodModel.lifeIndex.allergy = allergy
+    publish(copyWithMeta(lastGoodModel, "ready", false, nil))
+  end)
+end
+
+local function publishFailure(message)
+  lastFetchAt = os.time()
+  lastFetchFailed = true
+  if lastGoodModel ~= nil then
+    publish(copyWithMeta(lastGoodModel, "error", true, message))
+  else
+    publish(emptyModel("error", message, false))
+  end
+end
+
 local function requestWeather()
   if requestInFlight then
     return
@@ -701,20 +777,19 @@ local function requestWeather()
   if configError ~= nil then
     lastGoodModel = nil
     lastFetchAt = os.time()
+    lastFetchFailed = false
     publishUnconfigured(configError)
     return
   end
 
   requestInFlight = true
-  requestSerial += 1
-  local serial = requestSerial
   local fingerprint = configFingerprint()
   local url = API_URL .. numberText(longitude, 6) .. "," .. numberText(latitude, 6) .. API_SUFFIX
-  local loading = copyWithMeta(lastGoodModel, "loading", lastGoodModel ~= nil, nil)
-  if lastGoodModel == nil then
-    loading = emptyModel("loading", nil, false)
+  if lastGoodModel ~= nil then
+    publish(copyWithMeta(lastGoodModel, "loading", false, nil))
+  else
+    publish(emptyModel("loading", nil, false))
   end
-  publish(loading)
 
   local accepted = noctalia.http({
     url = url,
@@ -722,32 +797,19 @@ local function requestWeather()
     headers = { "Accept: application/json" },
   }, function(response)
     requestInFlight = false
-    if serial ~= requestSerial then
-      return
-    end
     if configFingerprint() ~= fingerprint then
       requestWeather()
       return
     end
 
-    local ok = type(response) == "table"
-      and response.ok == true
-      and number(response.status, 0) >= 200
-      and number(response.status, 0) < 300
-    if not ok then
-      lastFetchAt = os.time()
-      local message = failureMessage(response, nil)
-      if lastGoodModel ~= nil then
-        publish(copyWithMeta(lastGoodModel, "error", true, message))
-      else
-        publish(emptyModel("error", message, false))
-      end
+    local status = number(response.status, 0)
+    if not response.ok or status < 200 or status >= 300 then
+      publishFailure(failureMessage(response, nil))
       return
     end
 
     local payload, decodeError = noctalia.json.decode(tostring(response.body or ""))
     if type(payload) ~= "table" or payload.status ~= "ok" or type(payload.result) ~= "table" or type(payload.result.realtime) ~= "table" then
-      lastFetchAt = os.time()
       local apiError = nil
       if type(payload) == "table" and payload.status ~= "ok" then
         apiError = payload.error or payload.message or payload.status
@@ -756,30 +818,21 @@ local function requestWeather()
       if parseError == nil and apiError == nil then
         parseError = "invalid_response"
       end
-      local message = failureMessage(response, parseError, apiError)
-      if lastGoodModel ~= nil then
-        publish(copyWithMeta(lastGoodModel, "error", true, message))
-      else
-        publish(emptyModel("error", message, false))
-      end
+      publishFailure(failureMessage(response, parseError, apiError))
       return
     end
 
     local model = normalizeModel(payload)
     lastGoodModel = model
     lastFetchAt = os.time()
+    lastFetchFailed = false
     publish(model)
+    requestAllergy(latitude, longitude, fingerprint)
   end)
 
   if not accepted then
     requestInFlight = false
-    lastFetchAt = os.time()
-    local message = noctalia.tr("weather.errors.request_rejected")
-    if lastGoodModel ~= nil then
-      publish(copyWithMeta(lastGoodModel, "error", true, message))
-    else
-      publish(emptyModel("error", message, false))
-    end
+    publishFailure(noctalia.tr("weather.errors.request_rejected"))
   end
 end
 
@@ -792,22 +845,19 @@ end)
 
 function onConfigChanged()
   local fingerprint = configFingerprint()
-  local locationChanged = fingerprint ~= lastConfigFingerprint
-  lastConfigFingerprint = fingerprint
-  if locationChanged then
+  if fingerprint ~= lastConfigFingerprint then
+    lastConfigFingerprint = fingerprint
     requestWeather()
   end
 end
 
-function update()
-  local fingerprint = configFingerprint()
-  if fingerprint ~= lastConfigFingerprint then
-    lastConfigFingerprint = fingerprint
-    requestWeather()
-    return
-  end
+function onResume()
+  requestWeather()
+end
 
-  if not requestInFlight and (lastFetchAt == 0 or os.time() - lastFetchAt >= refreshIntervalSeconds()) then
+function update()
+  local wait = lastFetchFailed and RETRY_SECONDS or refreshIntervalSeconds()
+  if os.time() - lastFetchAt >= wait then
     requestWeather()
   end
 end

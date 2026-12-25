@@ -80,6 +80,7 @@ noctalia-plugins/
 │   ├── widget.luau
 │   ├── panel.luau
 │   ├── README.md
+│   ├── thumbnail.webp
 │   └── translations/
 └── xiaomi-plug/                 # id: 0x1ce/xiaomi-plug
     ├── plugin.toml

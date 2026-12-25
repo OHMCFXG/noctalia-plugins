@@ -58,22 +58,30 @@ end
 
 local function metricCell(title, value, glyph)
   return card({
-    ui.row({ align = "center", gap = 6 }, {
-      ui.glyph({ name = glyph, size = 15, color = "on_surface_variant" }),
-      ui.label({ text = title, fontSize = 11, color = "on_surface_variant", flexGrow = 1 }),
+    ui.row({ align = "center", gap = 5 }, {
+      ui.glyph({ name = glyph, size = 13, color = "on_surface_variant" }),
+      ui.label({ text = title, fontSize = 11, color = "on_surface_variant", maxLines = 1, flexGrow = 1 }),
     }),
-    ui.label({ text = value, fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+    ui.label({ text = value, fontSize = 14, fontWeight = "bold", color = "on_surface", maxLines = 1 }),
   }, {
+    gap = 4,
+    padding = 10,
+    radius = 12,
     flexGrow = 1,
-    minHeight = 66,
   })
 end
 
-local function pollutantRow(label, value)
-  return ui.row({ align = "center", gap = 8 }, {
-    ui.label({ text = label, width = 52, minWidth = 52, color = "on_surface_variant" }),
-    ui.label({ text = value, color = "on_surface", flexGrow = 1 }),
-  })
+local function grid(cells, columns)
+  local rows = {}
+  for index = 1, #cells, columns do
+    local row = {}
+    -- A short last row stretches its cells to fill the width.
+    for offset = 0, math.min(columns, #cells - index + 1) - 1 do
+      table.insert(row, cells[index + offset])
+    end
+    table.insert(rows, ui.row({ gap = 8, align = "stretch" }, row))
+  end
+  return ui.column({ gap = 8, align = "stretch" }, rows)
 end
 
 local function locationText()
@@ -83,15 +91,19 @@ local function locationText()
   if type(snapshot.latitude) == "number" and type(snapshot.longitude) == "number" then
     return string.format("%.3f, %.3f", snapshot.latitude, snapshot.longitude)
   end
-  return tr("weather.location_unknown")
+  return tr("weather.title")
 end
 
 local function header()
   local loading = text(snapshot.status, "unconfigured") == "loading"
+  local subtitle = tr("weather.footer.source")
+  if text(snapshot.updatedTime, "--:--") ~= "--:--" then
+    subtitle = tr("weather.footer.updated", { time = snapshot.updatedTime, source = subtitle })
+  end
   return ui.row({ align = "center", gap = 8 }, {
     ui.column({ gap = 2, flexGrow = 1 }, {
-      ui.label({ text = tr("weather.title"), fontSize = 17, fontWeight = "bold", color = "on_surface" }),
-      ui.label({ text = locationText(), fontSize = 11, color = "on_surface_variant" }),
+      ui.label({ text = locationText(), fontSize = 17, fontWeight = "bold", color = "on_surface", maxLines = 1 }),
+      ui.label({ text = subtitle, fontSize = 11, color = "on_surface_variant" }),
     }),
     ui.button({
       glyph = loading and "loader-2" or "refresh",
@@ -169,21 +181,22 @@ end
 
 local function currentMetricsSection()
   local current = type(snapshot.current) == "table" and snapshot.current or {}
-  return ui.column({ gap = 10, align = "stretch" }, {
-    sectionTitle(tr("weather.sections.current"), "activity"),
-    ui.row({ gap = 10, align = "stretch" }, {
-      metricCell(tr("weather.metrics.humidity"), text(current.humidityText), "droplets"),
-      metricCell(tr("weather.metrics.wind"), text(current.windDirectionText) .. " " .. text(current.windSpeedText), "wind"),
-    }),
-    ui.row({ gap = 10, align = "stretch" }, {
-      metricCell(tr("weather.metrics.visibility"), text(current.visibilityText), "eye"),
-      metricCell(tr("weather.metrics.pressure"), text(current.pressureText), "gauge"),
-    }),
-    ui.row({ gap = 10, align = "stretch" }, {
-      metricCell(tr("weather.metrics.clouds"), text(current.cloudrateText), "cloud"),
-      metricCell(tr("weather.metrics.dewpoint"), text(current.dewpointText), "thermometer"),
-    }),
-  })
+  return grid({
+    metricCell(tr("weather.metrics.humidity"), text(current.humidityText), "droplets"),
+    metricCell(tr("weather.metrics.wind"), text(current.windDirectionText) .. " " .. text(current.windSpeedText), "wind"),
+    metricCell(tr("weather.metrics.visibility"), text(current.visibilityText), "eye"),
+    metricCell(tr("weather.metrics.pressure"), text(current.pressureText), "gauge"),
+    metricCell(tr("weather.metrics.clouds"), text(current.cloudrateText), "cloud"),
+    metricCell(tr("weather.metrics.dewpoint"), text(current.dewpointText), "thermometer"),
+  }, 3)
+end
+
+local function axisLabels(values)
+  local labels = {}
+  for _, value in ipairs(values) do
+    table.insert(labels, ui.label({ text = text(value), fontSize = 10, color = "on_surface_variant" }))
+  end
+  return ui.row({ justify = "space_between" }, labels)
 end
 
 local function nowcastSection()
@@ -195,32 +208,40 @@ local function nowcastSection()
 
   local children = {
     sectionTitle(tr("weather.sections.nowcast"), "cloud-rain"),
-    ui.label({
-      text = tr("weather.nowcast.chart"),
-      fontSize = 11,
-      color = "on_surface_variant",
-    }),
-    ui.graph({
-      values = values,
-      height = 58,
-      color = "secondary",
-      fillOpacity = 0.22,
-      lineWidth = 2,
-    }),
+    ui.label({ text = tr("weather.nowcast.chart"), fontSize = 11, color = "on_surface_variant" }),
+    ui.graph({ values = values, height = 58, color = "secondary", fillOpacity = 0.22, lineWidth = 2 }),
   }
   local timeline = list(nowcast.timeline)
   if #timeline > 1 then
-    local labels = {}
-    for _, value in ipairs(timeline) do
-      table.insert(labels, ui.label({
-        text = text(value),
-        fontSize = 10,
-        color = "on_surface_variant",
-      }))
-    end
-    table.insert(children, ui.row({ justify = "space_between" }, labels))
+    table.insert(children, axisLabels(timeline))
   end
   return ui.column({ gap = 10, align = "stretch" }, children)
+end
+
+local hoveredHour = nil
+
+local function hourlyGraphCaption()
+  local point = hoveredHour ~= nil and list(snapshot.hourlyPoints)[hoveredHour] or nil
+  if type(point) == "table" then
+    return ui.label({
+      text = tr("weather.hourly.point", {
+        time = text(point.time),
+        temperature = text(point.temperatureText),
+        rain = text(point.rainProbabilityText),
+      }),
+      fontSize = 11,
+      fontWeight = "bold",
+      color = "on_surface",
+    })
+  end
+  return ui.row({ align = "center", gap = 6 }, {
+    ui.box({ width = 10, height = 3, radius = 2, fill = "primary" }),
+    ui.label({ text = tr("weather.hourly.temperature"), fontSize = 11, color = "on_surface_variant" }),
+    ui.box({ width = 10, height = 3, radius = 2, fill = "tertiary" }),
+    ui.label({ text = tr("weather.hourly.rain"), fontSize = 11, color = "on_surface_variant" }),
+    ui.spacer({ flexGrow = 1 }),
+    ui.label({ text = tr("weather.hourly.chart"), fontSize = 11, color = "on_surface_variant" }),
+  })
 end
 
 local function hourlySection()
@@ -234,7 +255,8 @@ local function hourlySection()
     local item = hourly[index]
     table.insert(cards, ui.column({
       key = "hour-" .. tostring(index),
-      width = 58,
+      flexGrow = 1,
+
       padding = 8,
       gap = 6,
       radius = 12,
@@ -250,54 +272,50 @@ local function hourlySection()
 
   local children = {
     sectionTitle(tr("weather.sections.hourly"), "clock"),
-    ui.row({ gap = 8, align = "stretch" }, cards),
+    ui.row({ gap = 6, align = "stretch" }, cards),
   }
   local graph = list(snapshot.hourlyGraph)
   if #graph > 1 then
-    table.insert(children, ui.label({
-      text = tr("weather.hourly.chart"),
-      fontSize = 11,
-      color = "on_surface_variant",
-    }))
+    local rain = list(snapshot.hourlyRainGraph)
+    table.insert(children, hourlyGraphCaption())
     table.insert(children, ui.graph({
       values = graph,
-      height = 54,
+      values2 = #rain == #graph and rain or nil,
+      height = 60,
       color = "primary",
+      color2 = "tertiary",
       fillOpacity = 0.18,
       lineWidth = 2,
+      onPointerMove = "onHourlyGraphMove",
+      onPointerLeave = "onHourlyGraphLeave",
     }))
     local graphLabels = list(snapshot.hourlyGraphLabels)
     if #graphLabels > 1 then
-      local labels = {}
-      for _, value in ipairs(graphLabels) do
-        table.insert(labels, ui.label({
-          text = text(value),
-          fontSize = 10,
-          color = "on_surface_variant",
-        }))
-      end
-      table.insert(children, ui.row({ justify = "space_between" }, labels))
+      table.insert(children, axisLabels(graphLabels))
     end
   end
   return ui.column({ gap = 10, align = "stretch" }, children)
 end
 
-local function dailyDateSlot(item, index)
-  return ui.column({
-    width = 52,
-    minWidth = 52,
-    align = "center",
-    justify = "center",
-  }, {
-    ui.label({
-      text = text(item.dateText),
-      maxWidth = 52,
-      maxLines = 1,
-      textAlign = "center",
-      fontWeight = index == 1 and "bold" or "normal",
-      color = "on_surface",
-    }),
-  })
+-- One shared scale for all days, so the bars compare across the week.
+local function temperatureBar(item, low, high)
+  local minValue = tonumber(item.temperatureMin)
+  local maxValue = tonumber(item.temperatureMax)
+  local span = high - low
+  local children = {}
+  if minValue ~= nil and maxValue ~= nil and span > 0 then
+    children = {
+      ui.spacer({ flexGrow = (minValue - low) / span }),
+      ui.box({ flexGrow = math.max(0.04, (maxValue - minValue) / span), height = 6, radius = 3, fill = "primary" }),
+      ui.spacer({ flexGrow = (high - maxValue) / span }),
+    }
+  end
+  return ui.row({ flexGrow = 1, height = 6, radius = 3, fill = "surface_variant", align = "center" }, children)
+end
+
+-- Labels ignore width, so fixed columns wrap them in a sized column.
+local function fixed(width, align, child)
+  return ui.column({ width = width, minWidth = width, align = align, justify = "center" }, { child })
 end
 
 local function dailySection()
@@ -306,29 +324,43 @@ local function dailySection()
     return nil
   end
 
+  local low, high = math.huge, -math.huge
+  for _, item in ipairs(daily) do
+    low = math.min(low, tonumber(item.temperatureMin) or low)
+    high = math.max(high, tonumber(item.temperatureMax) or high)
+  end
+
   local rows = {}
   for index, item in ipairs(daily) do
     table.insert(rows, ui.row({
       key = "day-" .. tostring(index),
       gap = 10,
-      padding = 10,
+      paddingH = 12,
+      paddingV = 8,
       radius = 12,
       fill = "surface_variant/0.38",
       align = "center",
     }, {
-      dailyDateSlot(item, index),
-      ui.glyph({ name = text(item.icon, "cloud"), size = 22, color = "primary" }),
-      ui.column({ gap = 2, flexGrow = 1 }, {
+      fixed(44, "start", ui.label({
+        text = text(item.dateText),
+        maxLines = 1,
+        fontWeight = index == 1 and "bold" or "normal",
+        color = "on_surface",
+      })),
+      ui.glyph({ name = text(item.icon, "cloud"), size = 20, color = "primary" }),
+      ui.column({ gap = 1, width = 84, minWidth = 84 }, {
         ui.label({ text = text(item.condition), maxLines = 1, color = "on_surface" }),
         ui.label({ text = tr("weather.daily.rain", { value = text(item.rainProbabilityText) }), fontSize = 10, color = "on_surface_variant" }),
       }),
-      ui.label({ text = text(item.temperatureText), fontSize = 12, color = "on_surface" }),
+      fixed(30, "end", ui.label({ text = text(item.temperatureMinText), color = "on_surface_variant" })),
+      temperatureBar(item, low, high),
+      fixed(30, "end", ui.label({ text = text(item.temperatureMaxText), fontWeight = "bold", color = "on_surface" })),
     }))
   end
 
   return ui.column({ gap = 10, align = "stretch" }, {
     sectionTitle(tr("weather.sections.daily"), "calendar"),
-    ui.column({ gap = 7, align = "stretch" }, rows),
+    ui.column({ gap = 6, align = "stretch" }, rows),
   })
 end
 
@@ -344,77 +376,77 @@ local function aqiColor(aqi)
   return "error"
 end
 
-local function airQualitySection()
+local function airAndSunSection()
   local air = type(snapshot.airQuality) == "table" and snapshot.airQuality or {}
-  if air.aqi == nil and air.pm25 == nil and air.pm10 == nil then
-    return nil
+  local astronomy = type(snapshot.astronomy) == "table" and snapshot.astronomy or {}
+  local cells = {}
+
+  if air.aqi ~= nil or air.pm25 ~= nil or air.pm10 ~= nil then
+    local color = aqiColor(air.aqi)
+    table.insert(cells, card({
+      ui.row({ align = "center", gap = 6 }, {
+        ui.glyph({ name = "leaf", size = 15, color = color }),
+        ui.label({ text = tr("weather.metrics.aqi"), fontSize = 11, color = "on_surface_variant", flexGrow = 1 }),
+        ui.label({ text = text(air.aqiText, "--"), fontSize = 11, fontWeight = "bold", color = color }),
+      }),
+      ui.label({ text = text(air.aqi), fontSize = 24, fontWeight = "bold", color = color }),
+      ui.progress({ progress = clamp((tonumber(air.aqi) or 0) / 300, 0, 1), height = 5, fill = color, track = "surface_variant" }),
+      ui.label({
+        text = tr("weather.pollutants.pm25") .. " " .. text(air.pm25) .. " · " .. tr("weather.pollutants.pm10") .. " " .. text(air.pm10),
+        fontSize = 10,
+        color = "on_surface_variant",
+      }),
+    }, { flexGrow = 1 }))
   end
 
-  local color = aqiColor(air.aqi)
-  local children = {
+  local function sunRow(glyph, label, value)
+    return ui.row({ align = "center", gap = 8 }, {
+      ui.glyph({ name = glyph, size = 18, color = "tertiary" }),
+      ui.label({ text = label, color = "on_surface_variant", flexGrow = 1 }),
+      ui.label({ text = text(value), fontSize = 15, fontWeight = "bold", color = "on_surface" }),
+    })
+  end
+  table.insert(cells, card({
+    sunRow("sunrise", tr("weather.metrics.sunrise"), astronomy.sunrise),
+    ui.separator({ color = "outline_variant/0.5" }),
+    sunRow("sunset", tr("weather.metrics.sunset"), astronomy.sunset),
+  }, { flexGrow = 1, justify = "center", gap = 10 }))
+
+  return ui.column({ gap = 10, align = "stretch" }, {
     sectionTitle(tr("weather.sections.air_quality"), "wind"),
-    ui.row({ gap = 10, align = "stretch" }, {
-      card({
-        ui.row({ align = "center", gap = 8 }, {
-          ui.glyph({ name = "leaf", size = 18, color = color }),
-          ui.column({ gap = 2, flexGrow = 1 }, {
-            ui.label({ text = tr("weather.metrics.aqi"), fontSize = 11, color = "on_surface_variant" }),
-            ui.label({ text = text(air.aqi), fontSize = 25, fontWeight = "bold", color = color }),
-          }),
-          ui.label({ text = text(air.aqiText, "--"), color = color, fontWeight = "bold" }),
-        }),
-        ui.progress({ progress = clamp((tonumber(air.aqi) or 0) / 300, 0, 1), height = 6, fill = color, track = "surface_variant" }),
-      }, { flexGrow = 1, minHeight = 82 }),
-      card({
-        ui.label({ text = tr("weather.metrics.pollutants"), fontSize = 11, color = "on_surface_variant" }),
-        pollutantRow(tr("weather.pollutants.pm25"), text(air.pm25)),
-        pollutantRow(tr("weather.pollutants.pm10"), text(air.pm10)),
-      }, { flexGrow = 1, minHeight = 82 }),
-    }),
-  }
-  return ui.column({ gap = 10, align = "stretch" }, children)
+    ui.row({ gap = 8, align = "stretch" }, cells),
+  })
 end
+
+local LIFE_INDEX = {
+  { key = "ultraviolet", label = "weather.life.ultraviolet", glyph = "sun" },
+  { key = "comfort", label = "weather.life.comfort", glyph = "mood-happy" },
+  { key = "dressing", label = "weather.life.dressing", glyph = "shirt" },
+  { key = "carWashing", label = "weather.life.car_washing", glyph = "car" },
+  { key = "coldRisk", label = "weather.life.cold_risk", glyph = "virus" },
+  { key = "allergy", label = "weather.life.allergy", glyph = "flower" },
+}
 
 local function lifeIndexSection()
   local life = type(snapshot.lifeIndex) == "table" and snapshot.lifeIndex or {}
-  local definitions = {
-    { key = "ultraviolet", label = "weather.life.ultraviolet", glyph = "sun" },
-    { key = "comfort", label = "weather.life.comfort", glyph = "mood-happy" },
-    { key = "dressing", label = "weather.life.dressing", glyph = "shirt" },
-    { key = "carWashing", label = "weather.life.car_washing", glyph = "car" },
-    { key = "coldRisk", label = "weather.life.cold_risk", glyph = "virus" },
-  }
   local cells = {}
-  for _, definition in ipairs(definitions) do
+  for _, definition in ipairs(LIFE_INDEX) do
     local item = life[definition.key]
     if type(item) == "table" and text(item.desc, "") ~= "" then
-      table.insert(cells, card({
-        ui.row({ align = "center", gap = 6 }, {
-          ui.glyph({ name = definition.glyph, size = 15, color = "secondary" }),
-          ui.label({ text = tr(definition.label), fontSize = 11, color = "on_surface_variant", flexGrow = 1 }),
-        }),
-        ui.label({ text = text(item.desc), fontWeight = "bold", color = "on_surface" }),
-      }, { flexGrow = 1, minHeight = 58 }))
+      table.insert(cells, metricCell(tr(definition.label), text(item.desc), definition.glyph))
     end
   end
   if #cells == 0 then
     return nil
   end
-
-  local rows = {}
-  for index = 1, #cells, 2 do
-    local row = { cells[index] }
-    if cells[index + 1] ~= nil then
-      table.insert(row, cells[index + 1])
-    end
-    table.insert(rows, ui.row({ gap = 10, align = "stretch" }, row))
-  end
-
   return ui.column({ gap = 10, align = "stretch" }, {
     sectionTitle(tr("weather.sections.life"), "heart"),
-    ui.column({ gap = 8, align = "stretch" }, rows),
+    grid(cells, 3),
   })
 end
+
+-- Alert code suffix: 01 blue, 02 yellow, 03 orange, 04 red.
+local ALERT_COLORS = { "#3B82F6", "#EAB308", "#F97316", "#EF4444" }
 
 local function alertsSection()
   local alerts = list(snapshot.alerts)
@@ -423,26 +455,22 @@ local function alertsSection()
   end
   local cards = {}
   for index, item in ipairs(alerts) do
+    local hex = ALERT_COLORS[tonumber(item.level) or 0]
+    local color = hex or "error"
     table.insert(cards, card({
       ui.row({ align = "center", gap = 7 }, {
-        ui.glyph({ name = "alert-triangle", size = 16, color = "error" }),
-        ui.label({ text = text(item.title, tr("weather.alert")), fontWeight = "bold", color = "error", flexGrow = 1 }),
+        ui.glyph({ name = "alert-triangle", size = 16, color = color }),
+        ui.label({ text = text(item.title, tr("weather.alert")), fontWeight = "bold", color = "on_surface", maxLines = 2, flexGrow = 1 }),
       }),
-      ui.label({ text = text(item.text), color = "on_surface", maxLines = 4 }),
-    }, { key = "alert-" .. tostring(index), fill = "error/0.12", border = "error/0.35", borderWidth = 1 }))
+      ui.label({ text = text(item.text), color = "on_surface_variant", maxLines = 4 }),
+    }, {
+      key = "alert-" .. tostring(index),
+      fill = hex and (hex .. "1F") or "error/0.12",
+      border = hex and (hex .. "73") or "error/0.45",
+      borderWidth = 1,
+    }))
   end
-  return ui.column({ gap = 8, align = "stretch" }, {
-    sectionTitle(tr("weather.sections.alerts"), "alert-triangle"),
-    ui.column({ gap = 8, align = "stretch" }, cards),
-  })
-end
-
-local function footerSection()
-  local astronomy = type(snapshot.astronomy) == "table" and snapshot.astronomy or {}
-  return ui.row({ gap = 10, align = "stretch" }, {
-    metricCell(tr("weather.metrics.sunrise"), text(astronomy.sunrise), "sunrise"),
-    metricCell(tr("weather.metrics.sunset"), text(astronomy.sunset), "sunset"),
-  })
+  return ui.column({ gap = 8, align = "stretch" }, cards)
 end
 
 local function emptyStateNotice()
@@ -479,48 +507,27 @@ local function render()
   elseif type(snapshot.current) ~= "table" or snapshot.current.temperature == nil then
     table.insert(body, emptyStateNotice())
   else
-    local banner = statusBanner()
-    if banner ~= nil then
-      table.insert(body, banner)
+    -- Optional sections return nil; `or false` keeps the array dense for ipairs.
+    for _, section in ipairs({
+      statusBanner() or false,
+      currentSection(),
+      alertsSection() or false,
+      currentMetricsSection(),
+      nowcastSection() or false,
+      hourlySection() or false,
+      dailySection() or false,
+      airAndSunSection(),
+      lifeIndexSection() or false,
+    }) do
+      if section then
+        table.insert(body, section)
+      end
     end
-    table.insert(body, currentSection())
-    local alerts = alertsSection()
-    if alerts ~= nil then
-      table.insert(body, alerts)
-    end
-    table.insert(body, currentMetricsSection())
-    local nowcast = nowcastSection()
-    if nowcast ~= nil then
-      table.insert(body, nowcast)
-    end
-    local hourly = hourlySection()
-    if hourly ~= nil then
-      table.insert(body, hourly)
-    end
-    local daily = dailySection()
-    if daily ~= nil then
-      table.insert(body, daily)
-    end
-    local air = airQualitySection()
-    if air ~= nil then
-      table.insert(body, air)
-    end
-    local life = lifeIndexSection()
-    if life ~= nil then
-      table.insert(body, life)
-    end
-    table.insert(body, footerSection())
-    table.insert(body, ui.label({
-      text = tr("weather.footer.updated", { time = text(snapshot.updatedTime), source = tr("weather.footer.source") }),
-      fontSize = 10,
-      color = "on_surface_variant",
-      textAlign = "center",
-    }))
   end
 
   panel.render(ui.column({ flexGrow = 1, gap = 14, align = "stretch" }, {
     header(),
-    ui.scroll({ flexGrow = 1, gap = 16, align = "stretch" }, body),
+    ui.scroll({ flexGrow = 1, gap = 14, align = "stretch" }, body),
   }))
 end
 
@@ -533,7 +540,28 @@ end)
 
 function onOpen(_context)
   panelOpen = true
+  hoveredHour = nil
   render()
+end
+
+function onHourlyGraphMove(normX)
+  local count = #list(snapshot.hourlyPoints)
+  if count == 0 then
+    return
+  end
+  local index = math.floor((tonumber(normX) or 0) * count) + 1
+  index = math.max(1, math.min(count, index))
+  if index ~= hoveredHour then
+    hoveredHour = index
+    render()
+  end
+end
+
+function onHourlyGraphLeave()
+  if hoveredHour ~= nil then
+    hoveredHour = nil
+    render()
+  end
 end
 
 function onClose()
