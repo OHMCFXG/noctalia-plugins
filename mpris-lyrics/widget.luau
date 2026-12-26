@@ -197,7 +197,8 @@ end
 -- ── Fill sweep ───────────────────────────────────────────────────────────────
 -- The service publishes the current line's word timing plus a playhead anchor;
 -- the widget extrapolates on its own clock so the sweep runs between snapshots.
-local FILL_TICK_MS = 66
+-- Sweep tick per frame-rate preset; the host clamps intervals below 16 ms.
+local FILL_TICK_MS = { ["60"] = 16, ["30"] = 33, ["15"] = 66 }
 local IDLE_TICK_MS = 1000
 
 -- Returns fillRanges + fillProgress for the current line, or nil when the line
@@ -408,7 +409,7 @@ end)
 -- onConfigChanged; the tick only drives the fill sweep while a line is playing.
 function update()
   local sweeping = snap.anchorPlaying and fillState() ~= nil
-  noctalia.setUpdateInterval(if sweeping then FILL_TICK_MS else IDLE_TICK_MS)
+  noctalia.setUpdateInterval(if sweeping then FILL_TICK_MS[cfgString("lyricFillFps", "60")] or 16 else IDLE_TICK_MS)
   if sweeping then
     render()
   end

@@ -164,6 +164,19 @@ entry = "widget.luau"
   default = true
 
   [[widget.setting]]
+  key = "lyricFillFps"
+  type = "select"
+  label_key = "settings.lyric_fill_fps.label"
+  description_key = "settings.lyric_fill_fps.description"
+  default = "60"
+  options = [
+    { value = "60", label_key = "settings.lyric_fill_fps.options.smooth" },
+    { value = "30", label_key = "settings.lyric_fill_fps.options.balanced" },
+    { value = "15", label_key = "settings.lyric_fill_fps.options.saver" },
+  ]
+  visible_when = { key = "lyricFill", values = ["true"] }
+
+  [[widget.setting]]
   key = "lyricFillUnsungOpacity"
   type = "int"
   label_key = "settings.lyric_fill_unsung_opacity.label"
