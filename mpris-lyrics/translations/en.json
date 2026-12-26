@@ -43,10 +43,6 @@
       "label": "Prefer Player Lyrics",
       "description": "Use lyrics provided by the player itself when available; otherwise search online."
     },
-    "timeout": {
-      "label": "NetEase Encryption Timeout",
-      "description": "Time limit for the NetEase request encryption step (ms). Rarely needs changing."
-    },
     "advance": {
       "label": "Lyrics Offset",
       "description": "Show lyrics earlier (positive) or later (negative), in ms. Adjust only if lyrics are consistently early or late."

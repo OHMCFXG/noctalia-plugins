@@ -61,16 +61,6 @@ description_key = "settings.prefer_player_lyrics.description"
 default = false
 
 [[setting]]
-key = "requestTimeoutMs"
-type = "int"
-label_key = "settings.timeout.label"
-description_key = "settings.timeout.description"
-default = 5000
-min = 1000
-max = 12000
-advanced = true
-
-[[setting]]
 key = "lyricAdvanceMs"
 type = "int"
 label_key = "settings.advance.label"

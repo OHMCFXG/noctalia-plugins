@@ -25,8 +25,9 @@ return function(ctx)
   local isStale = ctx.isStale
   local markFetchProgress = ctx.markFetchProgress
   local enqueueParseJob = ctx.enqueueParseJob
-  local requestTimeoutMs = ctx.requestTimeoutMs
 
+  -- openssl finishes in milliseconds; this only guards against a hung process.
+  local ENCRYPT_TIMEOUT_MS = 7000
   local WEAPI_PRESET_KEY_HEX = "30436f4a556d365179773857386a7564"
   local WEAPI_IV_HEX = "30313032303330343035303630373038"
   local WEAPI_PUBKEY = table.concat({
@@ -144,7 +145,7 @@ return function(ctx)
         local data = noctalia.json.decode(httpBody(res))
         callback(true, data, "")
       end)
-    end, requestTimeoutMs() + 2000)
+    end, ENCRYPT_TIMEOUT_MS)
     if not accepted then
       callback(false, nil, "runAsync rejected")
     end

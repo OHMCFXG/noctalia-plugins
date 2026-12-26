@@ -47,7 +47,6 @@ Then add `0x1ce/mpris-lyrics:bar` to a bar in the bar editor and play something.
 | Preferred Lyrics Source | `primaryLyricsSource` | NetEase | Others are tried if it has no lyrics |
 | Prefer Player Lyrics | `preferPlayerLyrics` | off | Use lyrics the player itself provides |
 | Lyrics Offset | `lyricAdvanceMs` | 0 | ms; positive shows lyrics earlier |
-| NetEase Encryption Timeout | `requestTimeoutMs` | 5000 | Advanced; rarely needs changing |
 
 **Middle-click the widget** (per bar instance):
 

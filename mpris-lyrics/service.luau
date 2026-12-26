@@ -45,8 +45,11 @@ local ACTIVE_POLL_MS = 200 -- noctalia.mediaPlayer(): in-process, cheap
 -- confirmed player sample.
 local nowMs = noctalia.nowMs
 
+-- A fetch that shows no progress for this long is abandoned.
+local LOADING_STALL_MS = 14000
+
 -- Fingerprint of the settings that decide which player / lyrics get fetched.
--- lyricAdvanceMs and requestTimeoutMs are read live and need no refetch.
+-- lyricAdvanceMs is read live and needs no refetch.
 local function lyricsConfigFingerprint()
   local list = cfg("playerFilterList")
   local listKey = ""
@@ -837,11 +840,6 @@ local function lyricsSourceOrder()
   return order
 end
 
-local requestTimeoutMs = function()
-  local t = tonumber(cfg("requestTimeoutMs")) or 5000
-  return math.max(1000, math.min(12000, t))
-end
-
 local sourceCtx = {
   qrcAvailable = function()
     return qrcInflateSupported
@@ -850,7 +848,6 @@ local sourceCtx = {
   isStale = isStale,
   markFetchProgress = markFetchProgress,
   enqueueParseJob = enqueueParseJob,
-  requestTimeoutMs = requestTimeoutMs,
   log = log,
 }
 local fetchLrcLib = require("./sources/lrclib.luau")(sourceCtx)
@@ -1000,8 +997,7 @@ local function checkFetchStall(t)
   end
   -- Sources run serially and NetEase chains four async legs, so measure time
   -- since the last sign of life rather than total elapsed.
-  local limit = math.max(12000, requestTimeoutMs() * 2 + 4000)
-  if (t - loadingSince) < limit then
+  if (t - loadingSince) < LOADING_STALL_MS then
     return
   end
   failLoading("timeout")
