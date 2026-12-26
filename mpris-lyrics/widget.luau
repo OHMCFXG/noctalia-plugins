@@ -129,6 +129,7 @@ local function readLayout()
     extraFontSize = cfgNumber("secondaryFontSize", 10, 7, 16),
     lineGap = cfgNumber("secondaryLineGap", -4, -12, 8),
     extraOpacity = cfgNumber("secondaryOpacity", 70, 30, 100) / 100,
+    unsungOpacity = cfgNumber("lyricFillUnsungOpacity", 50, 20, 90) / 100,
     rowGap = if showExtra then TWO_LINE_ROW_GAP else DEFAULT_ROW_GAP,
     vertical = barWidget.isVertical(),
   }
@@ -179,8 +180,11 @@ local function makeLabel(text, opts)
   if opts.opacity ~= nil then
     label.opacity = opts.opacity
   end
-  -- Current lyric line: primary colour sweeps across it word by word.
+  -- Current lyric line: primary colour sweeps across it word by word. The
+  -- unsung part is dimmed so the sweep stays visible even when the wallpaper
+  -- palette makes primary about as light as on_surface.
   if opts.fillRanges ~= nil then
+    label.color = "on_surface/" .. tostring(opts.unsungOpacity)
     label.fillColor = "primary"
     label.fillRanges = opts.fillRanges
     label.fillProgress = opts.fillProgress
@@ -253,6 +257,7 @@ local function buildLyricColumn(main, extra, width, layout, fetchState, fillRang
       textAlign = align,
       fillRanges = fillRanges,
       fillProgress = progress,
+      unsungOpacity = layout.unsungOpacity,
     })
     if layout.fixed then
       return forceWidthColumn(label, width)
@@ -266,6 +271,7 @@ local function buildLyricColumn(main, extra, width, layout, fetchState, fillRang
     textAlign = align,
     fillRanges = fillRanges,
     fillProgress = progress,
+    unsungOpacity = layout.unsungOpacity,
     fontSize = layout.primaryFontSize,
     fontWeight = "normal",
     baseline = "inkCentered",
@@ -347,6 +353,7 @@ local function render()
     tostring(layout.extraFontSize),
     tostring(layout.lineGap),
     tostring(layout.extraOpacity),
+    tostring(layout.unsungOpacity),
     tostring(padL),
     tostring(padR),
     layout.textAlign,

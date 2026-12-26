@@ -119,6 +119,10 @@
     "lyric_fill": {
       "label": "Word Highlight",
       "description": "Fill each word with the accent color as it is sung. Works only when the source provides word timing (some NetEase and QQ Music songs)."
+    },
+    "lyric_fill_unsung_opacity": {
+      "label": "Unsung Text Opacity",
+      "description": "How strong the not-yet-sung part of the current line looks while Word Highlight is on, from 20 (faintest) to 90. Lower it if the sweep is hard to see with a light accent color."
     }
   },
   "tooltip": {

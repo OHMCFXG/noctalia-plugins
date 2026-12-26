@@ -164,6 +164,17 @@ entry = "widget.luau"
   default = true
 
   [[widget.setting]]
+  key = "lyricFillUnsungOpacity"
+  type = "int"
+  label_key = "settings.lyric_fill_unsung_opacity.label"
+  description_key = "settings.lyric_fill_unsung_opacity.description"
+  default = 50
+  min = 20
+  max = 90
+  advanced = true
+  visible_when = { key = "lyricFill", values = ["true"] }
+
+  [[widget.setting]]
   key = "showSecondaryLine"
   type = "bool"
   label_key = "settings.show_secondary_line.label"
