@@ -1098,9 +1098,11 @@ end
 local pinned = false
 
 -- With nothing to remember yet (plugin start, or the host had a browser tab
--- active all along), look through every player for an allowed one, preferring
--- one that is playing. Its position here is only the cold-start guess; the
--- player's own Position takes over on the next poll.
+-- active all along), look through every player for an allowed one that is
+-- playing. A paused one is not adopted: it may have sat idle for days, and
+-- remembering a player only makes sense once the user has been listening to it.
+-- Its position here is only the cold-start guess; the player's own Position
+-- takes over on the next poll.
 local PLAYER_SCAN_MS = 2000
 local lastPlayerScanAt = 0
 local playerScanInFlight = false
@@ -1111,7 +1113,6 @@ local function pickAllowedPlayer(stdout)
   if type(list) ~= "table" then
     return nil
   end
-  local best = nil
   for _, raw in ipairs(list) do
     local p = {}
     for k, node in pairs(raw) do
@@ -1119,7 +1120,7 @@ local function pickAllowedPlayer(stdout)
     end
     local identity, desktopEntry = cleanText(p.identity), cleanText(p.desktop_entry)
     local title = cleanText(p.title)
-    if title ~= "" and playerAllowed(identity, desktopEntry) then
+    if title ~= "" and cleanText(p.playback_status) == "Playing" and playerAllowed(identity, desktopEntry) then
       local artists = {}
       for _, a in ipairs(if type(p.artists) == "table" then p.artists else {}) do
         local name = cleanText(a)
@@ -1137,15 +1138,12 @@ local function pickAllowedPlayer(stdout)
         album = cleanText(p.album),
         positionMs = math.max(0, math.floor((tonumber(p.position_us) or 0) / 1000)),
         lengthMs = math.max(0, math.floor((tonumber(p.length_us) or 0) / 1000)),
-        isPlaying = cleanText(p.playback_status) == "Playing",
+        isPlaying = true,
       }
-      if info.isPlaying then
-        return info
-      end
-      best = best or info
+      return info
     end
   end
-  return best
+  return nil
 end
 
 local function scanForAllowedPlayer(hostInfo)
