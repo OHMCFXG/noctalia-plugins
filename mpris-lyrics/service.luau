@@ -1182,7 +1182,11 @@ local function pollActivePlayer()
     applyActivePlayer(info)
     return
   end
-  if track.hasActiveTrack and track.busName ~= "" and info.busName ~= track.busName then
+  -- Keep following the remembered player, unless it is paused and the host's
+  -- (filtered) player is playing: the user has moved on to that one.
+  local otherPlaying = info.found and info.isPlaying
+  if track.hasActiveTrack and track.busName ~= "" and info.busName ~= track.busName
+    and (track.isPlaying or not otherPlaying) then
     pinned = true
     return
   end
